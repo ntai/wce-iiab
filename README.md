@@ -24,14 +24,17 @@ shipping it.**
 
    - **Leave the root password blank.** Debian then lets your own user run
      `sudo`, which every command below needs.
-   - **Choose a desktop**, such as Xfce. It brings Python and NetworkManager,
-     which `wce-box` needs.
+   - **Choose a desktop**, such as Xfce. It brings NetworkManager, which
+     `wce-box` needs.
 
-2. **Download `wce-box` on it (or copy it from a USB stick) and run:**
+2. **Download the install script on it and run it:**
 
-       wget https://raw.githubusercontent.com/ntai/wce-iiab/main/wce-box
-       chmod +x wce-box
-       sudo ./wce-box install
+       wget https://raw.githubusercontent.com/ntai/wce-iiab/main/install.sh
+       sh install.sh
+
+   It installs Python if it is missing, then downloads and runs `wce-box`,
+   which does the rest. To use your own copy of `wce-box`, for example from a
+   USB stick, put it in the same folder as `install.sh`.
 
    It asks two things:
 
@@ -131,7 +134,8 @@ The installation log is `/var/log/wce-box-install.log`.
 - **Unattended install.** Set `BOX_PORT` (a port name or `auto`) and
   `BOX_ADMIN_PASSWORD`.
 - **Code.** `wce-box` is one Python file that uses only the standard library, so
-  it runs on a freshly installed Debian.
+  it runs on a freshly installed Debian. `install.sh` only makes sure Python is
+  there, then runs `wce-box install`.
 - **Tests.** `python3 -m unittest discover tests` runs anywhere. On an installed
   box, `sudo tests/serve_test.py` tests the DHCP and DNS service over a virtual
   cable in about 35 seconds.
