@@ -1,0 +1,146 @@
+#!/usr/bin/python3
+"""Make a USB image that installs Debian for a classroom box.
+
+    debian-usb/make-image [--iso DEBIAN.iso] [--output wce-debian.iso]
+
+Downloads the current Debian installer unless --iso names one, and adds a
+"Classroom box" entry to its boot menu that already knows most answers.
+Needs xorriso:  sudo apt install xorriso
+"""
+import argparse
+import gzip
+import hashlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DEBIAN = "https://cdimage.debian.org/cdimage/release/current/amd64/iso-cd/"
+HOOKS = "usr/lib/post-base-installer.d"      # in the Debian installer
+ADDON = "/wce/addon.gz"         # a second initrd, holding our files
+KERNEL = "/install.amd/vmlinuz"
+INITRD = "/install.amd/gtk/initrd.gz"
+TITLE = "Classroom box (erases the disk)"
+
+
+def cpio(files):
+    """A gzipped cpio archive, the format of an initrd."""
+    data = b""
+    entries = [("wce", 0o040755, b"")]
+    entries += [(name, 0o100755, body) for name, body in files.items()]
+    entries += [("TRAILER!!!", 0, b"")]
+    for number, (name, mode, body) in enumerate(entries, 1):
+        path = name.encode() + b"\0"
+        fields = (number, mode, 0, 0, 1, 0, len(body), 0, 0, 0, 0, len(path), 0)
+        data += b"070701" + b"".join(b"%08X" % field for field in fields) + path
+        data += b"\0" * (-len(data) % 4) + body
+        data += b"\0" * (-len(data) % 4)
+    return gzip.compress(data)
+
+
+def replace_once(text, old, new):
+    if text.count(old) != 1:
+        sys.exit(f"ERROR: Debian's boot menu has changed; cannot find: {old!r}")
+    return text.replace(old, new)
+
+
+def grub_menu(text):        # UEFI computers
+    entry = f"""menuentry '{TITLE}' {{
+    set background_color=black
+    linux    {KERNEL} vga=788 --- quiet
+    initrd   {INITRD} {ADDON}
+}}
+"""
+    first = "menuentry --hotkey=g 'Graphical install' {"
+    return replace_once(text, first, entry + first)
+
+
+def isolinux_menu(text):    # older BIOS computers
+    entry = f"""default wce
+label wce
+\tmenu label {TITLE}
+\tmenu default
+\tkernel {KERNEL}
+\tappend vga=788 initrd={INITRD},{ADDON} --- quiet
+"""
+    text = replace_once(text, "default installgui\n", entry)
+    return replace_once(text, "\tmenu label ^Graphical install\n\tmenu default\n",
+                        "\tmenu label ^Graphical install\n")
+
+
+def no_speech_timeout(text):
+    """Stop the BIOS menu from starting the speech installer after 30 seconds."""
+    text, found = re.subn(r"^(timeout|ontimeout|menu autoboot) .*\n", "", text, flags=re.M)
+    if found != 3:
+        sys.exit("ERROR: Debian's boot menu has changed; cannot find its timeout.")
+    return text
+
+
+def download_debian(folder):
+    sums = urllib.request.urlopen(DEBIAN + "SHA256SUMS").read().decode()
+    want, name = re.search(r"^(\w{64})  (debian-[\d.]+-amd64-netinst\.iso)$",
+                           sums, re.M).groups()
+    iso = folder / name
+    if not iso.exists():
+        print(f"Downloading {name} (about 800 MB)")
+        partial = iso.with_suffix(".partial")
+        with urllib.request.urlopen(DEBIAN + name) as web, partial.open("wb") as file:
+            shutil.copyfileobj(web, file, 2**20)
+        partial.rename(iso)
+    with iso.open("rb") as file:
+        if hashlib.file_digest(file, "sha256").hexdigest() != want:
+            sys.exit(f"ERROR: {iso} is damaged. Delete it and try again.")
+    return iso
+
+
+def xorriso(*args):
+    done = subprocess.run(["xorriso", *map(str, args)], text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if done.returncode:
+        sys.exit(f"{done.stdout}\nERROR: xorriso failed.")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--iso", type=Path, help="a Debian 13 netinst image")
+    parser.add_argument("--output", type=Path, default=Path("wce-debian.iso"))
+    parser.add_argument("--answers", type=Path,
+                        help="more preseed answers, for unattended tests only")
+    args = parser.parse_args()
+    if not shutil.which("xorriso"):
+        sys.exit("ERROR: xorriso is missing. Run: sudo apt install xorriso")
+
+    iso = args.iso or download_debian(args.output.resolve().parent)
+    preseed = (HERE / "preseed.cfg").read_bytes()
+    if args.answers:
+        preseed += b"\n" + args.answers.read_bytes()
+    with tempfile.TemporaryDirectory() as name:
+        work = Path(name)
+        menus = {"/boot/grub/grub.cfg": grub_menu,
+                 "/isolinux/gtk.cfg": isolinux_menu,
+                 "/isolinux/spkgtk.cfg": no_speech_timeout}
+        (work / "addon.gz").write_bytes(cpio({
+            "preseed.cfg": preseed,
+            f"{HOOKS}/50wce-boot-disk": (HERE / "boot-disk.sh").read_bytes(),
+            "wce/choose-disk.sh": (HERE / "choose-disk.sh").read_bytes(),
+            "wce/install.sh": (HERE.parent / "install.sh").read_bytes(),
+        }))
+        changes = ["-map", work / "addon.gz", ADDON]
+        for number, (path, change) in enumerate(menus.items()):
+            old, new = work / f"old{number}", work / f"new{number}"
+            xorriso("-osirrox", "on", "-indev", iso, "-extract", path, old)
+            new.write_text(change(old.read_text()))
+            changes += ["-map", new, path]
+        args.output.unlink(missing_ok=True)
+        xorriso("-indev", iso, "-outdev", args.output,
+                "-boot_image", "any", "replay", *changes)
+    print(f"Made {args.output}. Write it to a USB stick.")
+
+
+if __name__ == "__main__":
+    main()

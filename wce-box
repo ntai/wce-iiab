@@ -121,7 +121,7 @@ def preflight():
     if platform.machine() != "x86_64":
         raise Error("This needs a 64-bit PC.")
     if not succeeds("systemctl", "is-active", "NetworkManager"):
-        raise Error("NetworkManager is not running. Install Debian with a desktop.")
+        raise Error("NetworkManager is not running. Install Debian with the Xfce desktop.")
     if not IIAB_DONE.exists():
         free_gb = shutil.disk_usage("/").free // 2**30
         mem_mb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // 2**20
@@ -507,6 +507,12 @@ def claim_port(port):
             "connection.autoconnect", "yes",
             "connection.autoconnect-priority", "100")
     run("nmcli", "-t", "con", "up", NM_PROFILE)
+    # NetworkManager may have tried the classroom port first with its only
+    # general profile, and left the port with internet unconnected.
+    for other in wired_ports():
+        state = output("nmcli", "-g", "GENERAL.STATE", "dev", "show", other)
+        if other != port and has_cable(other) and state.startswith("30 "):
+            succeeds("nmcli", "-w", "0", "dev", "connect", other)
 
 
 def dnsmasq_conf(port):

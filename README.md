@@ -19,18 +19,35 @@ shipping it.**
 
 ## Prepare the box
 
-1. **Install Debian 13**, and connect it to the internet. In the Debian
-   installer:
+1. **Install Debian 13** from the classroom USB stick. This **erases
+   everything on the computer.**
 
-   - **Leave the root password blank.** Debian then lets your own user run
-     `sudo`, which every command below needs.
-   - **Choose a desktop**, such as Xfce. It brings NetworkManager, which
-     `wce-box` needs.
+   1. Write `wce-debian.iso` to a USB stick (1 GB or larger), for example with
+      [balenaEtcher](https://etcher.balena.io). To make this file, see
+      [For maintainers](#for-maintainers).
+   2. Connect the computer to the internet, with a cable if possible.
+   3. Start the computer from the USB stick. Most computers show a boot menu if
+      you press F12, F9 or Esc right after turning them on.
+   4. Choose **Classroom box (erases the disk)** and press Enter.
+   5. Choose a password for the user `wce`, and write it down.
+   6. Check the disk shown on the screen, then answer **Yes** to erase it.
 
-2. **Download the install script on it and run it:**
+   The installer also asks for the Wi-Fi network if there is no cable, and which
+   disk to use if there are several. When it says the installation is complete,
+   remove the USB stick, choose Continue, and log in as `wce`.
+
+   *With the normal Debian installer instead:* leave the root password blank, so
+   that your user can run `sudo`, and choose the Xfce desktop, which brings
+   the NetworkManager that `wce-box` needs.
+
+2. **Run the install script.** Open a terminal and type:
+
+       sh install.sh
+
+   The classroom USB stick puts this file on the computer. After a normal Debian
+   installation, download it first:
 
        wget https://raw.githubusercontent.com/ntai/wce-iiab/main/install.sh
-       sh install.sh
 
    It installs Python if it is missing, then downloads and runs `wce-box`,
    which does the rest. To use your own copy of `wce-box`, for example from a
@@ -44,8 +61,8 @@ shipping it.**
    - **A password for `iiab-admin`**, the administrator account. Write it down
      for the school.
 
-   The rest runs by itself. Allow an hour or more, depending on the computer and
-   internet speed. If it fails, run the same command again; it continues
+   The rest runs by itself. Allow 15 minutes to over an hour, depending on the
+   computer and internet speed. If it fails, run the same command again; it continues
    where it stopped.
 
 3. **Restart:** `sudo reboot`
@@ -131,6 +148,10 @@ The installation log is `/var/log/wce-box-install.log`.
   checks again about once a minute, and stops if one appears.
 - **IIAB version.** Pinned by the `*_COMMIT` lines at the top of `wce-box`. After
   changing them, test a complete installation on a freshly installed computer.
+- **USB image.** `debian-usb/make-image` downloads the current Debian installer and
+  makes `wce-debian.iso`, with the answers from `debian-usb/preseed.cfg` built
+  in: US English, UTC time, user `wce`, computer name `box`, Xfce desktop. It
+  needs Linux and `xorriso`. The image contains no password.
 - **Unattended install.** Set `BOX_PORT` (a port name or `auto`) and
   `BOX_ADMIN_PASSWORD`.
 - **Code.** `wce-box` is one Python file that uses only the standard library, so
@@ -142,8 +163,11 @@ The installation log is `/var/log/wce-box-install.log`.
 
 ### Not tested yet
 
-- A complete installation from scratch with the current script
+Complete installations, from the USB image to an open `http://box` page, were
+tested in virtual machines (BIOS and UEFI, and a virtual USB network adapter).
+Still to test:
+
+- The USB image on a real laptop, especially its Wi-Fi during installation
+- A real USB network adapter
 - Student devices on the Wi-Fi of a real access point (the access point itself
   gets an address from the box)
-- A real USB network adapter
-- A computer without any wired port
