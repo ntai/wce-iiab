@@ -1,0 +1,133 @@
+# wce-box
+
+Turns a laptop or PC into an offline classroom server running
+[Internet-in-a-Box](https://internet-in-a-box.org) (IIAB). Students join the
+classroom Wi-Fi and open **http://box**. No internet is needed in the classroom.
+
+    students' devices ~~Wi-Fi~~ access point --cable-- box
+
+You need internet only while preparing the box. **Load all content before
+shipping it.**
+
+## What you need
+
+- A 64-bit PC with 2 GB of memory or more, and at least 20 GB of free disk
+  space plus room for content
+- A Wi-Fi access point and a network cable
+- A wired network port, or a USB network adapter. The adapter can be added
+  after installation.
+
+## Prepare the box
+
+1. **Install Debian 13 with a desktop** (such as Xfce), and connect it to the
+   internet.
+
+2. **Copy the `wce-box` file to it and run:**
+
+       chmod +x wce-box
+       sudo ./wce-box install
+
+   It asks two things:
+
+   - **Which wired port goes to the access point.** Choose `a` if you are
+     unsure or if the computer has no wired port yet. The box then looks for
+     one by itself, including USB adapters.
+   - **A password for `iiab-admin`**, the administrator account. Write it down
+     for the school.
+
+   The rest runs by itself. Allow an hour or more, depending on the computer and
+   internet speed. If it fails, run the same command again; it continues
+   where it stopped.
+
+3. **Restart:** `sudo reboot`
+
+4. **Add content** (see below).
+
+5. **Set up the access point** (see below), connect it, and check:
+
+       sudo wce-box status
+
+   Every line should say `ok`. Then join the Wi-Fi with a phone and open
+   `http://box`.
+
+## Add content
+
+Content comes as `.zim` files: Wikipedia, dictionaries, books and more, in many
+languages. Browse them at <https://download.kiwix.org/zim/>.
+
+    sudo wce-box add-zim https://download.kiwix.org/zim/...    # download
+    sudo wce-box add-zim /media/usb/file.zim                   # from a USB stick
+
+New content appears on the home page. A USB stick also works later at the
+school, without internet.
+
+Kolibri lessons are added in Kolibri itself, at `http://box/kolibri`. IIAB's
+administration page is `http://box/admin` (user `iiab-admin`).
+
+## Set up the access point
+
+The box gives out the network addresses, so the access point must not.
+
+1. Turn off the access point's own DHCP server, or set it to "access point" or
+   "bridge" mode.
+2. Give it a fixed address from `10.10.10.1` to `10.10.10.49`, but not
+   `10.10.10.10`, which is the box.
+3. Connect the box to one of its **LAN** ports, not the WAN/Internet port.
+
+The box starts serving within about a minute, and at every boot.
+
+## In the classroom
+
+- Turn on the box and the access point. Nobody needs to log in.
+- Phones may warn that the Wi-Fi has "no internet". That is normal. Choose to
+  stay connected, or turn off mobile data, or `http://box` may not open.
+- Type `http://box` with the `http://`; otherwise some browsers try to search.
+- The laptop keeps running with its lid closed. Leave it plugged in.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `sudo wce-box status` | Check that everything works |
+| `sudo wce-box add-zim FILE-or-URL` | Add content |
+| `sudo wce-box go-live` | Choose the classroom port again, and serve |
+| `sudo wce-box maintenance` | Stop serving, so the port can be used for internet |
+
+After `maintenance`, run `go-live` before giving the box back to the school.
+
+## If something is wrong
+
+Run `sudo wce-box status` first. Under "Classroom network" it may say:
+
+| Message | What to do |
+|---|---|
+| Waiting for a wired port or USB network adapter with a cable | Connect the cable and turn on the access point |
+| Not serving on ...: that network has its own DHCP server | Turn off DHCP on the access point. The box also says this, correctly, when plugged into a home or office network |
+| not started yet; reboot first | `sudo reboot` |
+| off (start it with ...) | `sudo wce-box go-live` |
+
+For the service's history: `journalctl -u wce-box-dhcp-dns`.
+The installation log is `/var/log/wce-box-install.log`.
+
+## For maintainers
+
+- **Network.** The box is `10.10.10.10` and gives out `10.10.10.50` to
+  `10.10.10.250`. It answers to `box`, `box.lan` and `box.wce-classroom.org`;
+  every other name gets "no such name", so apps fail fast instead of hanging.
+- **Why not IIAB's own network setup?** IIAB guesses the classroom port from
+  whichever port has internet during installation. On a one-port laptop that is
+  the same port. So `network_enabled` is `False`, and the `wce-box-dhcp-dns`
+  service does this job.
+- **DHCP safety.** The service serves only where no other DHCP server answers,
+  checks again about once a minute, and stops if one appears.
+- **IIAB version.** Pinned by the `*_COMMIT` lines at the top of `wce-box`. After
+  changing them, test a complete installation on a freshly installed computer.
+- **Unattended install.** Set `BOX_PORT` (a port name or `auto`) and
+  `BOX_ADMIN_PASSWORD`.
+- **Test.** `sudo tests/serve-test.sh`, on an installed box, uses a virtual cable.
+
+### Not tested yet
+
+- A complete installation from scratch with the current script
+- A real access point and a real USB network adapter
+- A computer without any wired port
