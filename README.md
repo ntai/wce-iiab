@@ -19,8 +19,13 @@ shipping it.**
 
 ## Prepare the box
 
-1. **Install Debian 13 with a desktop** (such as Xfce), and connect it to the
-   internet.
+1. **Install Debian 13**, and connect it to the internet. In the Debian
+   installer:
+
+   - **Leave the root password blank.** Debian then lets your own user run
+     `sudo`, which every command below needs.
+   - **Choose a desktop**, such as Xfce. It brings Python and NetworkManager,
+     which `wce-box` needs.
 
 2. **Download `wce-box` on it (or copy it from a USB stick) and run:**
 
