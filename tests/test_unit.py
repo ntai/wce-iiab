@@ -1,0 +1,69 @@
+"""Quick tests; no root or network needed: python3 -m unittest discover tests"""
+import contextlib
+import io
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from load import load
+
+box = load()
+
+
+class Ports(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.saved = Path(folder.name) / "port"
+        self.patch("CONF", Path(folder.name))
+        self.patch("wired_ports", lambda: ["eth0", "eth1", "usb0"])
+        self.patch("uplink_port", lambda: "eth0")
+        self.patch("is_usb", lambda port: port.startswith("usb"))
+
+    def patch(self, name, value):
+        patcher = mock.patch.object(box, name, value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def ask(self, *answers):
+        with (mock.patch("sys.stdin.isatty", return_value=True),
+              mock.patch("builtins.input", side_effect=answers),
+              contextlib.redirect_stdout(io.StringIO()) as shown):
+            box.ask_port()
+        return self.saved.read_text().strip(), shown.getvalue()
+
+    def test_candidates(self):
+        self.assertEqual(box.candidate_ports(), ["usb0", "eth1"])
+        box.save_port("eth0")
+        self.assertEqual(box.candidate_ports(), ["eth0"])
+        box.save_port("enx-replaced")
+        self.assertEqual(box.candidate_ports(), ["usb0", "eth1"])
+
+    def test_question(self):
+        self.assertEqual(self.ask("x", "9", "0", "2")[0], "eth1")
+        self.assertEqual(self.ask("")[0], "auto")
+        self.assertEqual(self.ask("A")[0], "auto")
+
+    def test_question_without_ports(self):
+        self.patch("wired_ports", lambda: [])
+        port, shown = self.ask("1", "a")
+        self.assertEqual(port, "auto")
+        self.assertIn("no wired port now", shown)
+
+    def test_named_port(self):
+        box.ask_port("eth1")
+        self.assertEqual(self.saved.read_text(), "eth1\n")
+        with self.assertRaises(box.Error):
+            box.ask_port("nope")
+
+
+class Vars(unittest.TestCase):
+    def test_set_vars(self):
+        text = "a: 1  # note\n#b: 5\nab: 2\nlast: 3"
+        self.assertEqual(box.set_vars(text, {"a": False, "b": "x"}),
+                         "a: False\n#b: 5\nab: 2\nlast: 3\nb: x\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,338 +1,444 @@
-#!/bin/bash
-# wce-box: turn a Debian 13 laptop into an offline classroom server.
-#
-#   sudo ./wce-box install            install Internet-in-a-Box (needs internet)
-#   sudo wce-box add-zim FILE|URL...  add Kiwix content
-#   sudo wce-box go-live [PORT|auto]  choose the classroom port and serve on it
-#   sudo wce-box maintenance          stop serving, use the port for internet again
-#   sudo wce-box status               check that everything works
-#
-# "install" can be run again after a failure; it continues where it stopped.
-set -euo pipefail
+#!/usr/bin/python3 -I
+"""wce-box: turn a Debian 13 laptop into an offline classroom server.
 
-BOX_NAME=box
-BOX_DOMAIN=${BOX_DOMAIN:-wce-classroom.org}
-BOX_IP=10.10.10.10              # IIAB's default address
-DHCP_FIRST=10.10.10.50          # .1-.49 stay free for access points, printers
-DHCP_LAST=10.10.10.250
+  sudo ./wce-box install             install Internet-in-a-Box (needs internet)
+  sudo wce-box add-zim FILE|URL...   add Kiwix content
+  sudo wce-box go-live [PORT|auto]   choose the classroom port and serve on it
+  sudo wce-box maintenance           stop serving, use the port for internet again
+  sudo wce-box status                check that everything works
+
+"install" can be run again after a failure; it continues where it stopped.
+"""
+# One file, standard library only: it must run on a freshly installed Debian.
+
+import getpass
+import json
+import os
+import platform
+import pwd
+import random
+import re
+import select
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+BOX_NAME = "box"
+BOX_DOMAIN = os.environ.get("BOX_DOMAIN", "wce-classroom.org")
+BOX_IP = "10.10.10.10"          # IIAB's default address
+DHCP_FIRST = "10.10.10.50"      # .1-.49 stay free for access points, printers
+DHCP_LAST = "10.10.10.250"
 
 # IIAB versions this script was tested with.
-IIAB_COMMIT=6bcbdbed3f59b0c9b64a86dd05c0a5a841944943
-CONSOLE_COMMIT=593fdf18f7eaf909c7134e7e185b19ecd2673a07
-FACTORY_COMMIT=766bd4d2d23e93082535bcfa74ef638468b13ca6
+IIAB_COMMITS = {
+    "iiab": "6bcbdbed3f59b0c9b64a86dd05c0a5a841944943",
+    "iiab-admin-console": "593fdf18f7eaf909c7134e7e185b19ecd2673a07",
+    "iiab-factory": "766bd4d2d23e93082535bcfa74ef638468b13ca6",
+}
+IIAB_VARS = {
+    "iiab_hostname": BOX_NAME,
+    "iiab_domain": BOX_DOMAIN,
+    "lan_ip": BOX_IP,
+    # wce-box runs the classroom network. IIAB picks its LAN port from whatever
+    # has internet at install time, which is wrong on a one-port laptop.
+    "network_enabled": False,
+    "hostapd_enabled": False,
+    # Not useful in an offline classroom
+    "captiveportal_install": False,
+    "remoteit_install": False,
+    "tailscale_install": False,
+    "bluetooth_install": False,
+    "matomo_install": False,
+    "matomo_enabled": False,
+}
 
-SELF=/usr/local/sbin/wce-box
-CONF=/etc/wce-box
-LOG=/var/log/wce-box-install.log
-VARS=/etc/iiab/local_vars.yml
-IIAB_DONE=/etc/iiab/install-flags/iiab-complete
-ZIMS=/library/zims/content
-NM_PROFILE=wce-classroom
-SERVICE=wce-box-dhcp-dns
-RUN=/run/wce-box
-POLL=5                          # seconds between checks of the port
+SELF = Path("/usr/local/sbin/wce-box")
+CONF = Path("/etc/wce-box")
+RUN = Path("/run/wce-box")
+LEASES = Path("/var/lib/wce-box/leases")
+LOG = Path("/var/log/wce-box-install.log")
+IIAB = Path("/opt/iiab")
+VARS = Path("/etc/iiab/local_vars.yml")
+IIAB_DONE = Path("/etc/iiab/install-flags/iiab-complete")
+ZIMS = Path("/library/zims/content")
+NET = Path("/sys/class/net")
+NM_PROFILE = "wce-classroom"
+SERVICE = "wce-box-dhcp-dns"
+POLL = 5            # seconds between checks of the port
+RECHECK = 60        # seconds between searches for other DHCP servers
 
-say()  { printf '\n==> %s\n' "$*"; }
-warn() { printf 'WARNING: %s\n' "$*" >&2; }
-die()  { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
+FREE, TAKEN, NO_CABLE = "free", "taken", "no cable"     # dhcp_probe results
+
+
+class Error(Exception):
+    """A problem to show to the person running the script."""
+
+
+def say(text):
+    print(f"\n==> {text}")
+
+
+def run(*cmd, **kwargs):
+    """Run a command; raise if it fails."""
+    return subprocess.run([str(c) for c in cmd], check=True, **kwargs)
+
+
+def succeeds(*cmd):
+    """Run a command quietly; tell whether it worked."""
+    return subprocess.run([str(c) for c in cmd], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
+def output(*cmd):
+    """The output of a command, or "" if it fails."""
+    done = subprocess.run([str(c) for c in cmd], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True)
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def read(path, default=""):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return default
+
 
 # ---------------------------------------------------------------- install
 
-preflight() {
-    say "Checking this computer"
-    # shellcheck disable=SC1091
-    . /etc/os-release
-    [ "${ID:-} ${VERSION_ID:-}" = "debian 13" ] ||
-        die "This needs Debian 13. Found: ${PRETTY_NAME:-unknown}"
-    [ "$(uname -m)" = x86_64 ] || die "This needs a 64-bit PC."
-    systemctl is-active -q NetworkManager ||
-        die "NetworkManager is not running. Install Debian with a desktop."
-    if [ ! -e "$IIAB_DONE" ]; then
-        local free_gb mem_mb
-        free_gb=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
-        mem_mb=$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo)
-        [ "$free_gb" -ge 20 ] || die "Needs 20 GB free disk; found ${free_gb} GB."
-        [ "$mem_mb" -ge 1800 ] || die "Needs 2 GB of memory; found ${mem_mb} MB."
-        getent hosts github.com >/dev/null ||
-            die "No internet. Connect to the internet and run this again."
-    fi
-    echo "OK"
-}
+def preflight():
+    say("Checking this computer")
+    release = platform.freedesktop_os_release()
+    if (release.get("ID"), release.get("VERSION_ID")) != ("debian", "13"):
+        raise Error(f"This needs Debian 13. Found: {release.get('PRETTY_NAME')}")
+    if platform.machine() != "x86_64":
+        raise Error("This needs a 64-bit PC.")
+    if not succeeds("systemctl", "is-active", "NetworkManager"):
+        raise Error("NetworkManager is not running. Install Debian with a desktop.")
+    if not IIAB_DONE.exists():
+        free_gb = shutil.disk_usage("/").free // 2**30
+        mem_mb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // 2**20
+        if free_gb < 20:
+            raise Error(f"Needs 20 GB free disk; found {free_gb} GB.")
+        if mem_mb < 1800:
+            raise Error(f"Needs 2 GB of memory; found {mem_mb} MB.")
+        try:
+            socket.getaddrinfo("github.com", 443)
+        except OSError:
+            raise Error("No internet. Connect to the internet and run this again.")
+    print("OK")
 
-# IIAB would create this account with a password published on the web.
-create_console_user() {
-    id iiab-admin &>/dev/null && return 0
-    local pw=${BOX_ADMIN_PASSWORD:-} again
-    if [ -z "$pw" ]; then
-        [ -t 0 ] || die "Set BOX_ADMIN_PASSWORD, or run this in a terminal."
-        echo "Choose a password for 'iiab-admin', the teacher/administrator account."
-        while :; do
-            read -r -s -p "Password: " pw; echo
-            read -r -s -p "Again:    " again; echo
-            [ "$pw" = "$again" ] || { echo "They differ. Try again."; continue; }
-            [ ${#pw} -ge 8 ] || { echo "Use at least 8 characters."; continue; }
-            break
-        done
-    fi
-    [ "$pw" != g0adm1n ] || die "That is IIAB's published password. Pick another."
-    useradd -m -s /bin/bash iiab-admin
-    printf 'iiab-admin:%s\n' "$pw" | chpasswd
-}
 
-clone_at() {    # clone_at NAME COMMIT
-    local dir=/opt/iiab/$1
-    if [ ! -d "$dir/.git" ]; then
-        rm -rf "$dir.partial"
-        git clone -q "https://github.com/iiab/$1" "$dir.partial"
-        git -C "$dir.partial" reset -q --hard "$2"
-        mv "$dir.partial" "$dir"
-    fi
-}
+def ask_password():
+    if not sys.stdin.isatty():
+        raise Error("Set BOX_ADMIN_PASSWORD, or run this in a terminal.")
+    print("Choose a password for 'iiab-admin', the teacher/administrator account.")
+    while True:
+        password = getpass.getpass("Password: ")
+        if password != getpass.getpass("Again:    "):
+            print("They differ. Try again.")
+        elif len(password) < 8:
+            print("Use at least 8 characters.")
+        else:
+            return password
 
-set_var() {     # set_var NAME VALUE, in local_vars.yml
-    if grep -q "^$1:" "$VARS.new"; then
-        sed -i "s|^$1:.*|$1: $2|" "$VARS.new"
-    else
-        echo "$1: $2" >> "$VARS.new"
-    fi
-}
 
-write_iiab_vars() {
-    [ ! -e "$VARS" ] || return 0
-    mkdir -p /etc/iiab
-    cp /opt/iiab/iiab/vars/local_vars_small.yml "$VARS.new"
-    set_var iiab_hostname "$BOX_NAME"
-    set_var iiab_domain "$BOX_DOMAIN"
-    set_var lan_ip "$BOX_IP"
-    # wce-box runs the classroom network. IIAB picks its LAN port from whatever
-    # has internet at install time, which is wrong on a one-port laptop.
-    set_var network_enabled False
-    set_var hostapd_enabled False
-    # Not useful in an offline classroom
-    set_var captiveportal_install False
-    set_var remoteit_install False
-    set_var tailscale_install False
-    set_var bluetooth_install False
-    set_var matomo_install False
-    set_var matomo_enabled False
-    mv "$VARS.new" "$VARS"
-}
+def create_console_user():
+    """IIAB would create this account with a password published on the web."""
+    try:
+        pwd.getpwnam("iiab-admin")
+        return
+    except KeyError:
+        pass
+    password = os.environ.get("BOX_ADMIN_PASSWORD") or ask_password()
+    if password == "g0adm1n":
+        raise Error("That is IIAB's published password. Pick another.")
+    run("useradd", "-m", "-s", "/bin/bash", "iiab-admin")
+    run("chpasswd", input=f"iiab-admin:{password}\n", text=True)
 
-install_iiab() {
-    if [ -e "$IIAB_DONE" ]; then
-        say "Internet-in-a-Box is already installed"
-        return 0
-    fi
-    clone_at iiab "$IIAB_COMMIT"
-    clone_at iiab-admin-console "$CONSOLE_COMMIT"
-    clone_at iiab-factory "$FACTORY_COMMIT"
-    write_iiab_vars
-    say "Installing Internet-in-a-Box. This can take an hour or more. Log: $LOG"
-    local try
-    for try in 1 2 3; do
-        # No terminal (setsid): IIAB's last step asks for Enter and reboots.
-        # Without a terminal it stops there instead, so the exit code means
-        # nothing and the "complete" flag is what counts.
-        setsid --wait bash /opt/iiab/iiab-factory/iiab --risky \
-            </dev/null 2>&1 | tee -a "$LOG" || true
-        [ ! -e "$IIAB_DONE" ] || return 0
-        warn "IIAB install attempt $try did not finish."
-        sleep 15
-    done
-    die "IIAB did not install. See $LOG, then run this command again."
-}
 
-never_sleep() {
-    say "Keeping the laptop awake, also with the lid closed"
-    mkdir -p /etc/systemd/logind.conf.d
-    cat > /etc/systemd/logind.conf.d/wce-box.conf <<'CONF'
+def clone_iiab():
+    for name, commit in IIAB_COMMITS.items():
+        repo = IIAB / name
+        if (repo / ".git").is_dir():
+            continue
+        partial = IIAB / f"{name}.partial"
+        shutil.rmtree(partial, ignore_errors=True)
+        run("git", "clone", "-q", f"https://github.com/iiab/{name}", partial)
+        run("git", "-C", partial, "reset", "-q", "--hard", commit)
+        partial.rename(repo)
+
+
+def set_vars(text, values):
+    """Set top-level variables in the text of a local_vars.yml."""
+    for name, value in values.items():
+        line = f"{name}: {value}"
+        text, found = re.subn(rf"^{name}:.*$", line, text, flags=re.M)
+        if not found:
+            text = text.rstrip("\n") + f"\n{line}\n"
+    return text
+
+
+def write_iiab_vars():
+    if VARS.exists():
+        return
+    VARS.parent.mkdir(parents=True, exist_ok=True)
+    text = (IIAB / "iiab/vars/local_vars_small.yml").read_text()
+    new = VARS.with_suffix(".new")
+    new.write_text(set_vars(text, IIAB_VARS))
+    new.rename(VARS)
+
+
+def run_iiab_installer():
+    """Run IIAB's own installer, showing and logging its output.
+
+    Its last step asks for Enter and reboots. In a session without a terminal
+    it stops there instead, so its exit code means nothing; IIAB_DONE counts.
+    """
+    env = {"HOME": "/root", **os.environ}
+    with LOG.open("ab") as log, subprocess.Popen(
+            ["bash", str(IIAB / "iiab-factory/iiab"), "--risky"], env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, start_new_session=True) as installer:
+        for line in installer.stdout:
+            log.write(line)
+            log.flush()
+            sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()
+
+
+def install_iiab():
+    if IIAB_DONE.exists():
+        say("Internet-in-a-Box is already installed")
+        return
+    clone_iiab()
+    write_iiab_vars()
+    say(f"Installing Internet-in-a-Box. This can take an hour or more. Log: {LOG}")
+    for attempt in 1, 2, 3:
+        run_iiab_installer()
+        if IIAB_DONE.exists():
+            return
+        print(f"WARNING: IIAB install attempt {attempt} did not finish.")
+        time.sleep(15)
+    raise Error(f"IIAB did not install. See {LOG}, then run this command again.")
+
+
+def never_sleep():
+    say("Keeping the laptop awake, also with the lid closed")
+    conf = Path("/etc/systemd/logind.conf.d/wce-box.conf")
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    conf.write_text("""\
 [Login]
 HandleLidSwitch=ignore
 HandleLidSwitchExternalPower=ignore
 HandleLidSwitchDocked=ignore
 IdleAction=ignore
-CONF
-    systemctl mask -q sleep.target suspend.target hibernate.target \
-        hybrid-sleep.target suspend-then-hibernate.target
-}
+""")
+    run("systemctl", "mask", "-q", "sleep.target", "suspend.target",
+        "hibernate.target", "hybrid-sleep.target", "suspend-then-hibernate.target")
 
-install_service() {
-    mkdir -p "$CONF" /var/lib/wce-box
-    chown dnsmasq: /var/lib/wce-box
-    if [ "$(readlink -f "$0")" != "$SELF" ]; then
-        install -m 755 "$0" "$SELF"
-    fi
-    cat > /etc/systemd/system/$SERVICE.service <<UNIT
+
+def install_service():
+    CONF.mkdir(parents=True, exist_ok=True)
+    LEASES.parent.mkdir(parents=True, exist_ok=True)
+    shutil.chown(LEASES.parent, "dnsmasq")
+    me = Path(__file__).resolve()
+    if me != SELF:
+        new = SELF.with_suffix(".new")
+        shutil.copyfile(me, new)
+        new.chmod(0o755)
+        new.rename(SELF)
+    Path(f"/etc/systemd/system/{SERVICE}.service").write_text(f"""\
 [Unit]
 Description=Classroom DHCP and DNS (wce-box)
 After=NetworkManager.service
 StartLimitIntervalSec=0
 
 [Service]
-ExecStart=$SELF serve
+ExecStart={SELF} serve
 Restart=always
 RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
-UNIT
-    systemctl daemon-reload
+""")
+    run("systemctl", "daemon-reload")
     # IIAB installs Debian's own dnsmasq service, which would compete with ours.
-    systemctl disable -q --now dnsmasq 2>/dev/null || true
-    systemctl reset-failed dnsmasq 2>/dev/null || true
-    systemctl try-restart $SERVICE      # use the new version if already running
-}
+    succeeds("systemctl", "disable", "-q", "--now", "dnsmasq")
+    succeeds("systemctl", "reset-failed", "dnsmasq")
+    run("systemctl", "try-restart", SERVICE)    # use the new version if running
 
-cmd_install() {
-    preflight
-    [ -e "$CONF/port" ] || ask_port
-    create_console_user
-    say "Updating Debian"
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get -q update
-    apt-get -qy -o Dpkg::Options::=--force-confold dist-upgrade
-    apt-get -qy install git curl python3 dnsmasq-base dnsutils
-    install_iiab
-    never_sleep
-    install_service
-    systemctl enable -q $SERVICE
-    say "Installed. Next steps:"
-    cat <<'NEXT'
+
+def cmd_install():
+    preflight()
+    if not (CONF / "port").exists():
+        ask_port()
+    create_console_user()
+    say("Updating Debian")
+    os.environ["DEBIAN_FRONTEND"] = "noninteractive"
+    run("apt-get", "-q", "update")
+    run("apt-get", "-qy", "-o", "Dpkg::Options::=--force-confold", "dist-upgrade")
+    run("apt-get", "-qy", "install", "git", "curl", "dnsmasq-base", "dnsutils")
+    install_iiab()
+    never_sleep()
+    install_service()
+    run("systemctl", "enable", "-q", SERVICE)
+    say("Installed. Next steps:")
+    print("""\
   1. sudo reboot
   2. Add content:  sudo wce-box add-zim FILE-or-URL
      or in a browser on this computer:  http://box/admin  (user iiab-admin)
   3. Unplug from the internet and connect the wired port to the access point.
      Turn off the access point's own DHCP server. The box starts serving by
      itself within a minute, now and at every boot.
-     Check with:  sudo wce-box status
-NEXT
-}
+     Check with:  sudo wce-box status""")
+
 
 # ---------------------------------------------------------------- content
 
-cmd_add_zim() {
-    [ $# -gt 0 ] || die "Usage: wce-box add-zim FILE-or-URL..."
-    [ -d "$ZIMS" ] || die "Internet-in-a-Box is not installed yet."
-    local src name size free
-    for src in "$@"; do
-        name=$(basename "${src%%\?*}")
-        [[ $name == *.zim ]] || die "Not a .zim file: $src"
-        if [ -e "$ZIMS/$name" ]; then echo "Already here: $name"; continue; fi
-        if [[ $src == http*://* ]]; then
-            size=$(curl -fsSLI "$src" | tr -d '\r' |
-                awk 'tolower($1) == "content-length:" {n = $2} END {print n + 0}') ||
-                die "Cannot download $src"
-        else
-            [ -f "$src" ] || die "No such file: $src"
-            size=$(stat -c %s "$src")
-        fi
-        free=$(df --output=avail -B1 "$ZIMS" | tail -1)
-        # Leave 3 GB so logs and Kolibri keep working.
-        [ $((size + 3000000000)) -lt "$free" ] ||
-            die "$name needs $((size / 1000000)) MB; the disk is too full."
-        say "Adding $name ($((size / 1000000)) MB)"
-        if [[ $src == http*://* ]]; then
-            curl -fL --retry 5 -C - -o "$ZIMS/$name.partial" "$src"
-        else
-            cp "$src" "$ZIMS/$name.partial"
-        fi
-        mv "$ZIMS/$name.partial" "$ZIMS/$name"
-    done
-    iiab-make-kiwix-lib
-    iiab-update-menus       # show it on the home page
-}
+def is_url(source):
+    return source.startswith(("http://", "https://"))
 
-# ---------------------------------------------------------------- network
 
-wired_ports() {
-    local d
-    for d in /sys/class/net/*; do
-        [ -e "$d/device" ] && [ ! -e "$d/phy80211" ] &&
-            [ "$(cat "$d/type")" = 1 ] && basename "$d"
-    done
-    return 0
-}
+def download_size(url):
+    headers = output("curl", "-fsSLI", url)
+    if not headers:
+        raise Error(f"Cannot download {url}")
+    sizes = re.findall(r"^content-length:\s*(\d+)", headers, re.M | re.I)
+    return int(sizes[-1]) if sizes else 0
 
-uplink_port() { ip -4 route show default | awk '{print $5; exit}'; }
 
-is_usb() { [[ $(readlink -f "/sys/class/net/$1/device") == */usb* ]]; }
-
-has_cable() { [ "$(cat "/sys/class/net/$1/carrier" 2>/dev/null)" = 1 ]; }
-
-save_port() {
-    mkdir -p "$CONF"
-    echo "$1" > "$CONF/port"
-}
-
-# Which port goes to the access point? Saves a port name, or "auto".
-ask_port() {
-    local ports p i=0 note answer up
-    if [ -n "${BOX_PORT:-}" ]; then
-        [ "$BOX_PORT" = auto ] || grep -qx "$BOX_PORT" <<<"$(wired_ports)" ||
-            die "No wired port called '$BOX_PORT'."
-        save_port "$BOX_PORT"
+def add_zim(source):
+    name = source.split("?")[0].rsplit("/", 1)[-1]
+    target = ZIMS / name
+    partial = ZIMS / f"{name}.partial"
+    if not name.endswith(".zim"):
+        raise Error(f"Not a .zim file: {source}")
+    if target.exists():
+        print(f"Already here: {name}")
         return
-    fi
-    if [ ! -t 0 ]; then save_port auto; return; fi
-    mapfile -t ports < <(wired_ports)
-    up=$(uplink_port)
-    say "Which wired port will be connected to the classroom access point?"
-    for p in "${ports[@]}"; do
-        i=$((i + 1))
-        note="address $(cat "/sys/class/net/$p/address")"
-        if is_usb "$p"; then note+=", USB adapter"; fi
-        if has_cable "$p"; then note+=", cable connected"; fi
-        if [ "$p" = "$up" ]; then note+=", internet now"; fi
-        echo "  $i) $p  ($note)"
-    done
-    [ $i -gt 0 ] || echo "  This computer has no wired port now. A USB adapter can be added later."
-    echo "  a) Find it automatically at every boot, including USB adapters"
-    while :; do
-        read -r -p "Choice [a]: " answer
-        case ${answer:-a} in
-            a|A) save_port auto; return ;;
-            *[!0-9]*) ;;
-            *) if [ "$answer" -ge 1 ] && [ "$answer" -le $i ]; then
-                   save_port "${ports[answer - 1]}"; return
-               fi ;;
-        esac
-        echo "Type one of the choices above."
-    done
-}
+    if is_url(source):
+        size = download_size(source)
+    elif Path(source).is_file():
+        size = Path(source).stat().st_size
+    else:
+        raise Error(f"No such file: {source}")
+    # Leave 3 GB so logs and Kolibri keep working.
+    if size + 3 * 10**9 > shutil.disk_usage(ZIMS).free:
+        raise Error(f"{name} needs {size // 10**6} MB; the disk is too full.")
+    say(f"Adding {name} ({size // 10**6} MB)")
+    if is_url(source):
+        run("curl", "-fL", "--retry", "5", "-C", "-", "-o", partial, source)
+    else:
+        shutil.copyfile(source, partial)
+    partial.rename(target)
 
-# Ports to try, best first. A chosen port that is gone (a replaced USB adapter
-# gets a new name) falls back to automatic.
-candidate_ports() {
-    local want p up
-    want=$(cat "$CONF/port" 2>/dev/null || echo auto)
-    if grep -qx "$want" <<<"$(wired_ports)"; then echo "$want"; return; fi
-    up=$(uplink_port)
-    for p in $(wired_ports); do
-        if [ "$p" != "$up" ] && is_usb "$p"; then echo "$p"; fi
-    done
-    for p in $(wired_ports); do
-        if [ "$p" != "$up" ] && ! is_usb "$p"; then echo "$p"; fi
-    done
-}
 
-dhcp_probe() {  # 0: no server, 1: server found, 2: no cable
-    python3 -I - "$1" <<'PYTHON'
-"""Look for a DHCP server on a network port, without configuring the port.
+def cmd_add_zim(*sources):
+    if not sources:
+        raise Error("Usage: wce-box add-zim FILE-or-URL...")
+    if not ZIMS.is_dir():
+        raise Error("Internet-in-a-Box is not installed yet.")
+    for source in sources:
+        add_zim(source)
+    run("iiab-make-kiwix-lib")
+    run("iiab-update-menus")        # show it on the home page
 
-usage: dhcp-probe IFACE
-exit 0: no server answered; 1: a server answered (printed); 2: no cable/link
-"""
-import os, random, select, socket, struct, sys, time
+
+# ---------------------------------------------------------------- ports
+
+def wired_ports():
+    return sorted(port.name for port in NET.iterdir()
+                  if (port / "device").exists()
+                  and not (port / "phy80211").exists()
+                  and read(port / "type") == "1")
+
+
+def uplink_port():
+    """The port with the default route, or None."""
+    routes = json.loads(output("ip", "-j", "-4", "route", "show", "default") or "[]")
+    return routes[0].get("dev") if routes else None
+
+
+def is_usb(port):
+    return "/usb" in str((NET / port / "device").resolve())
+
+
+def has_cable(port):
+    return read(NET / port / "carrier") == "1"
+
+
+def save_port(port):
+    CONF.mkdir(parents=True, exist_ok=True)
+    (CONF / "port").write_text(f"{port}\n")
+
+
+def ask_port(wanted=None):
+    """Which port goes to the access point? Saves a port name, or "auto"."""
+    ports = wired_ports()
+    wanted = wanted or os.environ.get("BOX_PORT")
+    if wanted:
+        if wanted != "auto" and wanted not in ports:
+            raise Error(f"No wired port called '{wanted}'.")
+        save_port(wanted)
+        return
+    if not sys.stdin.isatty():
+        save_port("auto")
+        return
+
+    say("Which wired port will be connected to the classroom access point?")
+    uplink = uplink_port()
+    for number, port in enumerate(ports, 1):
+        notes = [f"address {read(NET / port / 'address')}"]
+        if is_usb(port):
+            notes.append("USB adapter")
+        if has_cable(port):
+            notes.append("cable connected")
+        if port == uplink:
+            notes.append("internet now")
+        print(f"  {number}) {port}  ({', '.join(notes)})")
+    if not ports:
+        print("  This computer has no wired port now. A USB adapter can be added later.")
+    print("  a) Find it automatically at every boot, including USB adapters")
+    choices = {str(number): port for number, port in enumerate(ports, 1)}
+    choices.update({"": "auto", "a": "auto"})
+    while (answer := input("Choice [a]: ").strip().lower()) not in choices:
+        print("Type one of the choices above.")
+    save_port(choices[answer])
+
+
+def candidate_ports():
+    """Ports to try, best first.
+
+    A chosen port that is gone (a replaced USB adapter gets a new name) falls
+    back to automatic.
+    """
+    ports = wired_ports()
+    wanted = read(CONF / "port", "auto")
+    if wanted in ports:
+        return [wanted]
+    uplink = uplink_port()
+    return sorted((p for p in ports if p != uplink), key=lambda p: not is_usb(p))
+
+
+# ---------------------------------------------------------------- DHCP probe
 
 def checksum(data):
     if len(data) % 2:
         data += b"\0"
-    total = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
     while total >> 16:
         total = (total & 0xFFFF) + (total >> 16)
     return ~total & 0xFFFF
 
-def discover(mac, xid):
+
+def dhcp_discover(mac, xid):
+    """An Ethernet frame asking any DHCP server for an address."""
     bootp = struct.pack("!BBBBIHH4s4s4s4s16s64s128s", 1, 1, 6, 0, xid, 0, 0x8000,
                         b"", b"", b"", b"", mac, b"", b"")
     bootp += b"\x63\x82\x53\x63" + b"\x35\x01\x01" + b"\x37\x03\x01\x03\x06" + b"\xff"
@@ -343,210 +449,238 @@ def discover(mac, xid):
     ip = ip[:10] + struct.pack("!H", checksum(ip)) + ip[12:]
     return b"\xff" * 6 + mac + b"\x08\x00" + ip + udp
 
-def server_in(frame, xid):
+
+def is_dhcp_reply(frame, xid):
     if len(frame) < 14 + 20 + 8 + 240 or frame[12:14] != b"\x08\x00" or frame[23] != 17:
-        return None
+        return False
     ip = frame[14:]
     udp = ip[(ip[0] & 15) * 4:]
     if len(udp) < 248 or udp[:4] != b"\x00\x43\x00\x44":
-        return None
+        return False
     bootp = udp[8:]
-    if bootp[0] != 2 or struct.unpack("!I", bootp[4:8])[0] != xid:
-        return None
-    return socket.inet_ntoa(ip[12:16])
+    return bootp[0] == 2 and struct.unpack("!I", bootp[4:8])[0] == xid
 
-def main():
-    iface = sys.argv[1]
-    base = "/sys/class/net/%s/" % iface
+
+def dhcp_probe(port):
+    """Look for a DHCP server on a port, without configuring the port.
+
+    Only servers on the wire see the question, not a dnsmasq on this computer.
+    """
+    if not has_cable(port):
+        return NO_CABLE
     try:
-        linked = open(base + "carrier").read().strip() == "1"
-    except OSError:
-        linked = False
-    if not linked:
-        print("%s: no cable or link" % iface)
-        return 2
-    mac = bytes.fromhex(open(base + "address").read().strip().replace(":", ""))
-    xid = random.getrandbits(32)
-    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
-    s.bind((iface, 0))
-    for _ in range(3):
-        s.send(discover(mac, xid))
-        end = time.time() + 3
-        while time.time() < end:
-            if select.select([s], [], [], max(0, end - time.time()))[0]:
-                server = server_in(s.recv(2048), xid)
-                if server:
-                    print("%s: DHCP server found at %s" % (iface, server))
-                    return 1
-    print("%s: no other DHCP server" % iface)
-    return 0
+        mac = bytes.fromhex(read(NET / port / "address").replace(":", ""))
+        xid = random.getrandbits(32)
+        with socket.socket(socket.AF_PACKET, socket.SOCK_RAW,
+                           socket.htons(0x0800)) as sock:
+            sock.bind((port, 0))
+            for _ in range(3):
+                sock.send(dhcp_discover(mac, xid))
+                end = time.monotonic() + 3
+                while (left := end - time.monotonic()) > 0:
+                    if (select.select([sock], [], [], left)[0]
+                            and is_dhcp_reply(sock.recv(2048), xid)):
+                        return TAKEN
+    except OSError:         # the adapter was unplugged
+        return NO_CABLE
+    return FREE
 
-if __name__ == "__main__":
-    sys.exit(main())
-PYTHON
-}
 
-delete_profile() {
-    if nmcli con show $NM_PROFILE &>/dev/null; then
-        nmcli -t con delete $NM_PROFILE
-    fi
-}
+# ---------------------------------------------------------------- serving
 
-# Give PORT the classroom address.
-claim_port() {
-    if [ "$(nmcli -g connection.interface-name con show $NM_PROFILE 2>/dev/null)" != "$1" ]; then
-        delete_profile
-        nmcli -t con add type ethernet ifname "$1" con-name $NM_PROFILE \
-            ipv4.method manual ipv4.addresses "$BOX_IP/24" ipv4.never-default yes \
-            ipv6.method disabled \
-            connection.autoconnect yes connection.autoconnect-priority 100 || return 1
-    fi
-    nmcli -t con up $NM_PROFILE
-}
+def delete_profile():
+    if succeeds("nmcli", "con", "show", NM_PROFILE):
+        run("nmcli", "-t", "con", "delete", NM_PROFILE)
 
-# Serve on PORT until the cable is pulled or another DHCP server shows up.
-serve_on() {
-    local port=$1 dnsmasq ticks=0 rc
-    claim_port "$port" || return 0
-    write_dnsmasq_conf "$port"
-    /usr/sbin/dnsmasq --keep-in-foreground --conf-file="$CONF/dnsmasq.conf" --pid-file &
-    dnsmasq=$!
-    echo "$port" > "$RUN/port"
-    echo "Serving the classroom on $port"
-    while kill -0 $dnsmasq 2>/dev/null && has_cable "$port"; do
-        sleep "$POLL"
-        ticks=$((ticks + 1))
-        [ $((ticks % 12)) -eq 0 ] || continue
-        # The probe does not reach our own dnsmasq, only servers on the wire.
-        rc=0; dhcp_probe "$port" >/dev/null || rc=$?
-        if [ $rc -eq 1 ]; then
-            echo "Another DHCP server appeared on $port; stopping"
-            break
-        fi
-    done
-    rm -f "$RUN/port"
-    kill $dnsmasq 2>/dev/null
-    wait $dnsmasq 2>/dev/null
-    echo "Stopped serving on $port"
-}
 
-# The service: wait for a usable port, as long as it takes.
-cmd_serve() {
-    set +e
-    local port rc text last=
-    mkdir -p "$RUN"
-    while :; do
-        text="Waiting for a wired port or USB network adapter with a cable"
-        for port in $(candidate_ports); do
-            has_cable "$port" || continue
-            rc=0; dhcp_probe "$port" >/dev/null || rc=$?
-            if [ $rc -eq 0 ]; then
-                serve_on "$port"
-                last=
-                continue 2
-            elif [ $rc -eq 1 ]; then
-                text="Not serving on $port: that network has its own DHCP server"
-                delete_profile      # let the port get a normal address
-            fi
-        done
-        [ "$text" = "$last" ] || echo "$text"
-        last=$text
-        sleep "$POLL"
-    done
-}
+def claim_port(port):
+    """Give the port the classroom address."""
+    if output("nmcli", "-g", "connection.interface-name",
+              "con", "show", NM_PROFILE) != port:
+        delete_profile()
+        run("nmcli", "-t", "con", "add", "type", "ethernet",
+            "ifname", port, "con-name", NM_PROFILE,
+            "ipv4.method", "manual", "ipv4.addresses", f"{BOX_IP}/24",
+            "ipv4.never-default", "yes", "ipv6.method", "disabled",
+            "connection.autoconnect", "yes",
+            "connection.autoconnect-priority", "100")
+    run("nmcli", "-t", "con", "up", NM_PROFILE)
 
-write_dnsmasq_conf() {
-    cat > "$CONF/dnsmasq.conf" <<CONF
-interface=$1
+
+def dnsmasq_conf(port):
+    return f"""\
+interface={port}
 except-interface=lo
 bind-dynamic
 user=dnsmasq
 no-resolv
 no-hosts
-domain=$BOX_DOMAIN
+domain={BOX_DOMAIN}
 # host-record, not address=: an IPv6 lookup must not say the name is missing.
-host-record=$BOX_NAME,$BOX_NAME.lan,$BOX_NAME.$BOX_DOMAIN,$BOX_IP
+host-record={BOX_NAME},{BOX_NAME}.lan,{BOX_NAME}.{BOX_DOMAIN},{BOX_IP}
 # There is no internet: say "no such name" at once, so apps do not hang.
 address=/#/
 dhcp-authoritative
-dhcp-range=$DHCP_FIRST,$DHCP_LAST,255.255.255.0,2h
-dhcp-leasefile=/var/lib/wce-box/leases
-CONF
-}
+dhcp-range={DHCP_FIRST},{DHCP_LAST},255.255.255.0,2h
+dhcp-leasefile={LEASES}
+"""
 
-cmd_go_live() {
-    [ -e "$IIAB_DONE" ] || die "Run 'wce-box install' first."
-    if [ $# -gt 0 ]; then BOX_PORT=$1; fi
-    ask_port
-    delete_profile
-    install_service
-    systemctl enable -q $SERVICE
-    systemctl restart $SERVICE
-    say "Classroom port: $(cat "$CONF/port"). Students open http://$BOX_NAME"
-    echo "Serving starts once the port is connected to the access point."
-    echo "Check with: sudo wce-box status   Undo with: sudo wce-box maintenance"
-}
 
-cmd_maintenance() {
-    systemctl disable -q --now $SERVICE 2>/dev/null || true
-    delete_profile
-    say "Classroom network is off. The wired port can be used for internet again."
-}
+def serve_on(port):
+    """Serve until the cable is pulled or another DHCP server shows up."""
+    claim_port(port)
+    conf = CONF / "dnsmasq.conf"
+    conf.write_text(dnsmasq_conf(port))
+    dnsmasq = subprocess.Popen(["/usr/sbin/dnsmasq", "--keep-in-foreground",
+                                f"--conf-file={conf}", "--pid-file"])
+    try:
+        (RUN / "port").write_text(port)
+        print(f"Serving the classroom on {port}")
+        next_probe = time.monotonic() + RECHECK
+        while dnsmasq.poll() is None and has_cable(port):
+            time.sleep(POLL)
+            if time.monotonic() >= next_probe:
+                if dhcp_probe(port) == TAKEN:
+                    print(f"Another DHCP server appeared on {port}; stopping")
+                    break
+                next_probe = time.monotonic() + RECHECK
+    finally:
+        (RUN / "port").unlink(missing_ok=True)
+        dnsmasq.terminate()
+        dnsmasq.wait()
+    print(f"Stopped serving on {port}")
 
-cmd_status() {
-    local bad=0 port code path
-    # check TEXT COMMAND...
-    check() {
-        local text=$1; shift
-        if "$@"; then echo "  ok    $text"; else echo "  FAIL  $text"; bad=1; fi
-    }
-    say "Internet-in-a-Box"
-    check "installed" test -e "$IIAB_DONE"
-    for path in /home/ /kiwix/ /kolibri/ /admin/; do
-        code=$(curl -sL -m 20 -o /dev/null -w '%{http_code}' "http://localhost$path" || true)
-        check "http://$BOX_NAME$path ($code)" test "$code" = 200
-    done
-    echo "  content: $(find "$ZIMS" -name '*.zim' 2>/dev/null | wc -l) ZIM file(s);" \
-        "$(df -h --output=avail / | tail -1 | tr -d ' ') disk free"
-    say "Classroom network"
-    if ! systemctl is-enabled -q $SERVICE 2>/dev/null; then
-        echo "  off (start it with: sudo wce-box go-live)"
-        return $bad
-    fi
-    echo "  chosen port: $(cat "$CONF/port")"
-    port=$(cat "$RUN/port" 2>/dev/null)
-    if [ -n "$port" ]; then
-        check "serving on $port" true
-        check "address $BOX_IP on $port" \
-            grep -q " $BOX_IP/" <<<"$(ip -4 -o addr show dev "$port")"
-        check "name '$BOX_NAME' resolves" \
-            test "$(dig +short +time=2 +tries=1 @$BOX_IP $BOX_NAME)" = $BOX_IP
-        echo "  devices with an address: $(wc -l < /var/lib/wce-box/leases)"
-    elif ! systemctl is-active -q $SERVICE; then
-        check "serving (not started yet; reboot first)" false
-    else
-        check "serving" false
-        journalctl -u $SERVICE -n 1 --no-pager -o cat | sed 's/^/        /'
-    fi
-    return $bad
-}
+
+def cmd_serve():
+    """The service: wait for a usable port, as long as it takes."""
+    RUN.mkdir(parents=True, exist_ok=True)
+    (RUN / "port").unlink(missing_ok=True)      # left by a killed service
+    last = None
+    while True:
+        text = "Waiting for a wired port or USB network adapter with a cable"
+        for port in candidate_ports():
+            state = dhcp_probe(port)
+            if state == FREE:
+                try:
+                    serve_on(port)
+                    text = None
+                except subprocess.CalledProcessError as error:
+                    text = f"Cannot use {port}: {error}"
+                break
+            if state == TAKEN:
+                text = f"Not serving on {port}: that network has its own DHCP server"
+                delete_profile()        # let the port get a normal address
+        if text and text != last:
+            print(text)
+        last = text
+        time.sleep(POLL)
+
+
+def cmd_go_live(port=None):
+    if not IIAB_DONE.exists():
+        raise Error("Run 'wce-box install' first.")
+    ask_port(port)
+    delete_profile()
+    install_service()
+    run("systemctl", "enable", "-q", SERVICE)
+    run("systemctl", "restart", SERVICE)
+    say(f"Classroom port: {read(CONF / 'port')}. Students open http://{BOX_NAME}")
+    print("Serving starts once the port is connected to the access point.")
+    print("Check with: sudo wce-box status   Undo with: sudo wce-box maintenance")
+
+
+def cmd_maintenance():
+    succeeds("systemctl", "disable", "-q", "--now", SERVICE)
+    delete_profile()
+    say("Classroom network is off. The wired port can be used for internet again.")
+
+
+# ---------------------------------------------------------------- status
+
+def http_status(url):
+    try:
+        with urllib.request.urlopen(url, timeout=20) as reply:
+            return reply.status
+    except urllib.error.HTTPError as error:
+        return error.code
+    except OSError:
+        return "no answer"
+
+
+def cmd_status():
+    """Print the checks; the result is the exit code."""
+    failed = False
+
+    def check(text, ok):
+        nonlocal failed
+        failed = failed or not ok
+        print(f"  {'ok  ' if ok else 'FAIL'}  {text}")
+
+    say("Internet-in-a-Box")
+    check("installed", IIAB_DONE.exists())
+    for path in "/home/", "/kiwix/", "/kolibri/", "/admin/":
+        code = http_status(f"http://localhost{path}")
+        check(f"http://{BOX_NAME}{path} ({code})", code == 200)
+    free_gb = shutil.disk_usage("/").free // 2**30
+    print(f"  content: {len(list(ZIMS.glob('*.zim')))} ZIM file(s); {free_gb} GB disk free")
+
+    say("Classroom network")
+    if not succeeds("systemctl", "is-enabled", SERVICE):
+        print("  off (start it with: sudo wce-box go-live)")
+        return failed
+    print(f"  chosen port: {read(CONF / 'port')}")
+    port = read(RUN / "port")
+    if not succeeds("systemctl", "is-active", SERVICE):
+        check("serving (not started yet; reboot first)", False)
+    elif not port:
+        check("serving", False)
+        print("       ", output("journalctl", "-u", SERVICE, "-n", "1",
+                                "--no-pager", "-o", "cat"))
+    else:
+        check(f"serving on {port}", True)
+        check(f"address {BOX_IP} on {port}",
+              f" {BOX_IP}/" in output("ip", "-4", "-o", "addr", "show", "dev", port))
+        check(f"name '{BOX_NAME}' resolves",
+              output("dig", "+short", "+time=2", "+tries=1",
+                     f"@{BOX_IP}", BOX_NAME) == BOX_IP)
+        print(f"  devices with an address: {len(read(LEASES).splitlines())}")
+    return failed
+
 
 # ---------------------------------------------------------------- main
 
-command=${1:-help}
-[ $# -eq 0 ] || shift
+COMMANDS = {
+    "install": (cmd_install, 0),            # function, most arguments
+    "add-zim": (cmd_add_zim, None),
+    "go-live": (cmd_go_live, 1),
+    "maintenance": (cmd_maintenance, 0),
+    "status": (cmd_status, 0),
+    "serve": (cmd_serve, 0),                # run by the service
+}
 
-case $command in
-    help|-h|--help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit 0 ;;
-esac
-[ "$(id -u)" = 0 ] || die "Run it with sudo."
 
-case $command in
-    install)     cmd_install ;;
-    add-zim)     cmd_add_zim "$@" ;;
-    go-live)     cmd_go_live "$@" ;;
-    maintenance) cmd_maintenance ;;
-    status)      set +e; cmd_status ;;
-    serve)       cmd_serve ;;
-    *)           die "Unknown command '$command'. Try: wce-box help" ;;
-esac
+def main(args):
+    sys.stdout.reconfigure(line_buffering=True)     # keep log lines in order
+    if not args or args[0] in ("help", "-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    name, *rest = args
+    if name not in COMMANDS:
+        raise Error(f"Unknown command '{name}'. Try: wce-box help")
+    command, most = COMMANDS[name]
+    if most is not None and len(rest) > most:
+        raise Error(f"Too many arguments for '{name}'. Try: wce-box help")
+    if os.geteuid() != 0:
+        raise Error("Run it with sudo.")
+    return int(command(*rest) or 0)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Error as error:
+        sys.exit(f"\nERROR: {error}")
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"\nERROR: this command failed: {' '.join(error.cmd)}")
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("\nStopped.")

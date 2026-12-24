@@ -22,8 +22,9 @@ shipping it.**
 1. **Install Debian 13 with a desktop** (such as Xfce), and connect it to the
    internet.
 
-2. **Copy the `wce-box` file to it and run:**
+2. **Download `wce-box` on it (or copy it from a USB stick) and run:**
 
+       wget https://raw.githubusercontent.com/ntai/wce-iiab/main/wce-box
        chmod +x wce-box
        sudo ./wce-box install
 
@@ -124,10 +125,16 @@ The installation log is `/var/log/wce-box-install.log`.
   changing them, test a complete installation on a freshly installed computer.
 - **Unattended install.** Set `BOX_PORT` (a port name or `auto`) and
   `BOX_ADMIN_PASSWORD`.
-- **Test.** `sudo tests/serve-test.sh`, on an installed box, uses a virtual cable.
+- **Code.** `wce-box` is one Python file that uses only the standard library, so
+  it runs on a freshly installed Debian.
+- **Tests.** `python3 -m unittest discover tests` runs anywhere. On an installed
+  box, `sudo tests/serve_test.py` tests the DHCP and DNS service over a virtual
+  cable in about 35 seconds.
 
 ### Not tested yet
 
 - A complete installation from scratch with the current script
-- A real access point and a real USB network adapter
+- Student devices on the Wi-Fi of a real access point (the access point itself
+  gets an address from the box)
+- A real USB network adapter
 - A computer without any wired port
