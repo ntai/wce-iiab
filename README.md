@@ -16,15 +16,35 @@ shipping it.**
 - A Wi-Fi access point and a network cable
 - A wired network port, or a USB network adapter. The adapter can be added
   after installation.
+- To make the USB stick: a USB stick (1 GB or larger), and a computer with Linux
+  (Debian or Ubuntu), internet, and 2 GB of free disk space
+
+## Make the USB stick
+
+Do this once, on your own computer. The same stick works for many boxes.
+
+1. Open a terminal and type:
+
+       sudo apt install xorriso wget
+       wget -O wce-iiab.tar.gz https://github.com/ntai/wce-iiab/archive/refs/heads/main.tar.gz
+       tar xzf wce-iiab.tar.gz
+       cd wce-iiab-main
+       debian-usb/make-image
+
+   This downloads the Debian installer (about 800 MB) from debian.org, checks
+   it, and makes `wce-debian.iso` from it, in the same folder. It includes the
+   firmware that most Wi-Fi cards need.
+
+2. Write `wce-debian.iso` to the USB stick, for example with
+   [balenaEtcher](https://etcher.balena.io). This **erases everything on the
+   stick.**
 
 ## Prepare the box
 
 1. **Install Debian 13** from the classroom USB stick. This **erases
    everything on the computer.**
 
-   1. Write `wce-debian.iso` to a USB stick (1 GB or larger), for example with
-      [balenaEtcher](https://etcher.balena.io). To make this file, see
-      [For maintainers](#for-maintainers).
+   1. If you have no classroom USB stick yet, [make one](#make-the-usb-stick).
    2. Connect the computer to the internet, with a cable if possible.
    3. Start the computer from the USB stick. Most computers show a boot menu if
       you press F12, F9 or Esc right after turning them on.
@@ -150,8 +170,9 @@ The installation log is `/var/log/wce-box-install.log`.
   changing them, test a complete installation on a freshly installed computer.
 - **USB image.** `debian-usb/make-image` downloads the current Debian installer and
   makes `wce-debian.iso`, with the answers from `debian-usb/preseed.cfg` built
-  in: US English, UTC time, user `wce`, computer name `box`, Xfce desktop. It
-  needs Linux and `xorriso`. The image contains no password.
+  in: US English, UTC time, user `wce`, computer name `box`, Xfce desktop. The
+  image contains no password. Do not put it on GitHub; everyone makes their own.
+  To use a Debian installer you already have, add `--iso FILE`.
 - **Unattended install.** Set `BOX_PORT` (a port name or `auto`) and
   `BOX_ADMIN_PASSWORD`.
 - **Code.** `wce-box` is one Python file that uses only the standard library, so

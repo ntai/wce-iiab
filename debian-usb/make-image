@@ -91,9 +91,12 @@ def download_debian(folder):
         with urllib.request.urlopen(DEBIAN + name) as web, partial.open("wb") as file:
             shutil.copyfileobj(web, file, 2**20)
         partial.rename(iso)
+    digest = hashlib.sha256()
     with iso.open("rb") as file:
-        if hashlib.file_digest(file, "sha256").hexdigest() != want:
-            sys.exit(f"ERROR: {iso} is damaged. Delete it and try again.")
+        while block := file.read(2**20):
+            digest.update(block)
+    if digest.hexdigest() != want:
+        sys.exit(f"ERROR: {iso} is damaged. Delete it and try again.")
     return iso
 
 
