@@ -21,23 +21,18 @@ shipping it.**
 
 ## Make the USB stick
 
-Do this once, on your own computer. The same stick works for many boxes.
+Do this once, on your own computer. The same stick works for many boxes. Put the
+stick in, open a terminal and type:
 
-1. Open a terminal and type:
+    wget -qO- https://raw.githubusercontent.com/ntai/wce-iiab/main/make-usb.sh | bash
 
-       sudo apt install xorriso wget
-       wget -O wce-iiab.tar.gz https://github.com/ntai/wce-iiab/archive/refs/heads/main.tar.gz
-       tar xzf wce-iiab.tar.gz
-       cd wce-iiab-main
-       debian-usb/make-image
+This downloads the Debian installer (about 800 MB) from debian.org, makes
+`wce-debian.iso` from it, and asks which USB stick to write it to. It then
+**erases everything on that stick.** The installer includes the firmware that
+most Wi-Fi cards need.
 
-   This downloads the Debian installer (about 800 MB) from debian.org, checks
-   it, and makes `wce-debian.iso` from it, in the same folder. It includes the
-   firmware that most Wi-Fi cards need.
-
-2. Write `wce-debian.iso` to the USB stick, for example with
-   [balenaEtcher](https://etcher.balena.io). This **erases everything on the
-   stick.**
+The files stay in `~/wce-usb`, so making another stick is quick. Delete that
+folder when you are done.
 
 ## Prepare the box
 
@@ -168,8 +163,9 @@ The installation log is `/var/log/wce-box-install.log`.
   checks again about once a minute, and stops if one appears.
 - **IIAB version.** Pinned by the `*_COMMIT` lines at the top of `wce-box`. After
   changing them, test a complete installation on a freshly installed computer.
-- **USB image.** `debian-usb/make-image` downloads the current Debian installer and
-  makes `wce-debian.iso`, with the answers from `debian-usb/preseed.cfg` built
+- **USB image.** `make-usb.sh` runs `debian-usb/make-image` and writes the result
+  to a stick. `make-image` downloads the current Debian installer and makes
+  `wce-debian.iso`, with the answers from `debian-usb/preseed.cfg` built
   in: US English, UTC time, user `wce`, computer name `box`, Xfce desktop. The
   image contains no password. Do not put it on GitHub; everyone makes their own.
   To use a Debian installer you already have, add `--iso FILE`.
