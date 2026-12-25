@@ -81,7 +81,8 @@ SHARES = {                      # what share-iiab offers: only public content
     "modules": Path("/library/www/html/modules"),
 }
 NET = Path("/sys/class/net")
-NM_PROFILE = "wce-classroom"
+NM_PROFILE = "wce-classroom"    # the classroom port, while serving
+NM_WIRED = "wce-wired"          # every other wired port
 SERVICE = "wce-box-dhcp-dns"
 POLL = 5            # seconds between checks of the port
 ONLINE_WAIT = 60    # seconds to wait for the internet, or for a box that shares
@@ -370,6 +371,7 @@ def cmd_install():
     run("apt-get", "-qy", "install", "git", "curl", "dnsmasq-base", "dnsutils",
         "rsync")
     never_sleep()
+    add_wired_profile()
     install_service()
     install_commands()
     say("Installed. Next, with internet:  setup-iiab")
@@ -391,8 +393,8 @@ def cmd_setup():
         disable_debian_dnsmasq()
         say("Internet-in-a-Box is installed. Restart the computer.")
     print("""\
-  Add content:  sudo wce-box add-zim FILE-or-URL
-     or in a browser on this computer:  http://box/admin  (user iiab-admin)
+  Add content:  in a browser on this computer, http://box/admin  (user iiab-admin)
+     or here:  sudo wce-box add-zim FILE-or-URL
   When all content is there, connect the access point and run:  start-iiab""")
 
 
@@ -600,22 +602,26 @@ def delete_profile():
         run("nmcli", "-t", "con", "delete", NM_PROFILE)
 
 
-def connect_idle_ports(skip=None):
-    """Connect the wired ports that have a cable but no connection.
+def add_wired_profile():
+    """Let every wired port connect by itself, also after a reboot.
 
-    NetworkManager may have tried the classroom port first with its only
-    general profile, and left the port with internet unconnected. Each port gets
-    a profile of its own, until the next reboot: sharing one would disconnect
-    the other port.
+    Debian's installer leaves one general profile, which works on one port at a
+    time. With two ports, NetworkManager may use it on the empty classroom port,
+    give up there, and never connect the port with internet.
     """
+    if not succeeds("nmcli", "con", "show", NM_WIRED):
+        run("nmcli", "-t", "con", "add", "type", "ethernet", "ifname", "*",
+            "con-name", NM_WIRED, "connection.multi-connect", "multiple",
+            "connection.autoconnect-retries", "0")
+
+
+def connect_idle_ports(skip=None):
+    """Connect the wired ports that have a cable but no connection."""
+    add_wired_profile()
     for port in wired_ports():
         state = output("nmcli", "-g", "GENERAL.STATE", "dev", "show", port)
         if port != skip and has_cable(port) and state.startswith("30 "):
-            profile = f"wce-{port}"
-            if not succeeds("nmcli", "con", "show", profile):
-                succeeds("nmcli", "con", "add", "save", "no", "type", "ethernet",
-                         "ifname", port, "con-name", profile)
-            succeeds("nmcli", "-w", "0", "con", "up", profile)
+            succeeds("nmcli", "-w", "0", "con", "up", NM_WIRED, "ifname", port)
 
 
 def claim_port(port):
@@ -726,7 +732,8 @@ def stop_serving():
 
 def rsyncd_conf():
     """rsync's server mode: no login, and only these folders can be read."""
-    conf = "read only = yes\nuse chroot = yes\nexclude = *.partial\n"
+    conf = ("read only = yes\nuse chroot = yes\nreverse lookup = no\n"
+            "exclude = *.partial\n")
     for name, folder in SHARES.items():
         if folder.is_dir():
             conf += f"[{name}]\npath = {folder}\n"
@@ -802,14 +809,11 @@ def cmd_copy():
         size += max(0, new - folder_size(incoming))
     check_space("The content", size)
     say(f"Copying {size // 10**6} MB")
-    new_lessons = False
     for name, incoming in todo.items():
         print(f"{name}:")
         run(*rsync_command(name, incoming, "--info=progress2"))
-        if name == "kolibri" and folder_size(incoming):
-            new_lessons = True
         merge(incoming, SHARES[name])
-    if new_lessons:
+    if "kolibri" in todo:       # always: the last run may have stopped before this
         say("Adding the lessons to Kolibri")
         run("systemctl", "stop", "kolibri")
         try:

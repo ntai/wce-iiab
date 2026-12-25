@@ -8,11 +8,15 @@ Wi-Fi and open **http://box**. No internet is needed in the classroom.
 
 ## Quick start
 
-You need a computer with Debian or Ubuntu, a USB stick, the computer that becomes
-the box, and a Wi-Fi access point. Stay connected to the internet until step 4.
+**All the steps are done on Linux.** Step 1 needs a computer that already runs
+Linux (Debian or Ubuntu). If you only have Windows or a Mac, borrow or set up a
+Linux computer first. Steps 2 to 4 are done on the box, which gets Linux in step 2.
 
-**Step 1. Make the USB stick.** Put the stick in your own computer, open a terminal
-and type the line below. ⚠️ This erases everything on the stick.
+You also need a USB stick, the computer that becomes the box, and a Wi-Fi access
+point. Stay connected to the internet until step 4.
+
+**Step 1. Make the USB stick.** Put the stick in your Linux computer, open a
+terminal and type the line below. ⚠️ This erases everything on the stick.
 
     wget -qO- https://raw.githubusercontent.com/ntai/wce-iiab/main/make-usb.sh | bash
 
@@ -22,10 +26,9 @@ and type the line below. ⚠️ This erases everything on the stick.
 Then log in as `wce`. A window opens and installs the rest. Answer its questions,
 and press Enter at the end to restart.
 
-**Step 3. Add content.** Copy the address of a file from
-<https://download.kiwix.org/zim/>, open a terminal on the box, and type:
-
-    sudo wce-box add-zim ADDRESS
+**Step 3. Add content.** On the box, open **<http://box/admin>** in the web browser
+and log in as `iiab-admin`. Click **Install Content**, then **Get ZIM Files from
+Kiwix**. Tick what you want, and click **Install Selected ZIMs**.
 
 **Step 4. Start the classroom.** Turn off DHCP on the access point
 ([how](#step-4-start-the-classroom)), connect it to the box with a cable, and type:
@@ -48,8 +51,9 @@ Join the Wi-Fi with a phone and open **http://box**. Done!
 - A Wi-Fi access point and a network cable
 - A wired network port on the box, or a USB network adapter. The adapter can be
   added after installation.
-- For the USB stick: a stick of 1 GB or larger, and a computer with Debian or
-  Ubuntu, internet, and 2 GB of free disk space
+- For the USB stick: a stick of 1 GB or larger, and a Linux computer (Debian or
+  Ubuntu) with internet and 2 GB of free disk space. The command does not work on
+  Windows or a Mac.
 
 ## Step 1: Make the USB stick
 
@@ -60,8 +64,9 @@ The command downloads the Debian installer (about 800 MB) from debian.org, makes
 **erases everything on that stick**, so check its size and name first. The
 installer includes the firmware that most Wi-Fi cards need.
 
-The files stay in `~/wce-usb`, so making another stick is quick. Delete that
-folder when you are done.
+The files stay in `~/wce-usb`, so making another stick is quick, and a download
+that was interrupted continues when you run the command again. Delete that folder
+when you are done.
 
 ## Step 2: Install the box
 
@@ -98,18 +103,31 @@ the box, and `setup-iiab` installs Internet-in-a-Box.
 
 ## Step 3: Add content
 
-Content comes as `.zim` files: Wikipedia, dictionaries, books and more, in many
-languages. Browse them at <https://download.kiwix.org/zim/>. Add as many as you
-like, **before the box goes to the school**, while it still has internet.
+Do this **before the box goes to the school**, while it still has internet.
 
-    sudo wce-box add-zim https://download.kiwix.org/zim/...    # download
-    sudo wce-box add-zim /media/usb/file.zim                   # from a USB stick
+1. On the box, open the web browser (the globe at the bottom of the screen) and go to
+   **<http://box/admin>**.
+2. Log in as `iiab-admin`, with the password you chose in step 2.
+3. Click **Install Content** at the top, then **Get ZIM Files from Kiwix** on the
+   left. The list has Wikipedia, dictionaries, books and more. For other languages,
+   click **Select Languages**.
+4. Tick what you want. The page shows how much space it needs, and how much there is.
+5. Click **Install Selected ZIMs**.
+6. To follow the downloads, click **Utilities**, then **Display Job Status**. Wait
+   until every line says `SUCCEEDED`. Large files can take hours.
 
-New content appears on the home page. A USB stick also works later at the
-school, without internet.
+New content appears on the home page, **<http://box>**.
 
-Kolibri lessons are added in Kolibri itself, at `http://box/kolibri`. IIAB's
-administration page is `http://box/admin` (user `iiab-admin`).
+Kolibri lessons are added in Kolibri itself, at <http://box/kolibri>.
+
+### With a file or an address
+
+If you already have a `.zim` file, or its address from
+<https://download.kiwix.org/zim/>, you can add it in a terminal. A USB stick also
+works later at the school, without internet.
+
+    sudo wce-box add-zim /media/usb/file.zim
+    sudo wce-box add-zim https://download.kiwix.org/zim/...
 
 ### Copy the content from another box
 
@@ -212,6 +230,10 @@ go on with step 3.
   service does this job.
 - **DHCP safety.** The service serves only where no other DHCP server answers,
   checks again about once a minute, and stops if one appears.
+- **Wired ports.** Debian's installer leaves one network profile that works on one
+  port at a time, so a computer with two ports could stay offline. `install.sh` adds
+  the profile `wce-wired`, which connects all of them. While serving, the classroom
+  port uses `wce-classroom` instead.
 - **Copying content.** `share-iiab` runs rsync's server mode on `10.10.10.10`, port
   873: no login and no encryption, read-only, and only the folders in `SHARES` in
   `wce-box`. Anyone on the classroom network can read them while it runs. `copy-iiab`
@@ -248,6 +270,7 @@ Still to test:
 - The USB image on a real laptop, especially its Wi-Fi during installation
 - A real USB network adapter
 - Internet-in-a-Box in size medium or large
-- `share-iiab` and `copy-iiab` between two boxes
+- `share-iiab` and `copy-iiab` between two real boxes (tested between two virtual
+  machines)
 - Student devices on the Wi-Fi of a real access point (the access point itself
   gets an address from the box)

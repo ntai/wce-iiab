@@ -71,7 +71,8 @@ write_stick() {
         as_root umount "$mount" </dev/null ||
             die "$mount is in use. Close its windows and try again."
     done < <(lsblk -nlo MOUNTPOINTS "$stick")
-    as_root dd if="$iso" of="$stick" bs=4M conv=fsync status=progress </dev/null ||
+    # oflag=direct: otherwise the progress counts what is only in memory so far.
+    as_root dd if="$iso" of="$stick" bs=4M oflag=direct conv=fsync status=progress </dev/null ||
         die "Could not write to $stick."
     echo "Checking the stick"
     as_root blockdev --flushbufs "$stick" </dev/null

@@ -5,7 +5,7 @@
 
 Downloads the current Debian installer unless --iso names one, and adds a
 "Classroom box" entry to its boot menu that already knows most answers.
-Needs xorriso:  sudo apt install xorriso
+Needs xorriso and wget:  sudo apt install xorriso wget
 """
 import argparse
 import gzip
@@ -85,18 +85,24 @@ def download_debian(folder):
     want, name = re.search(r"^(\w{64})  (debian-[\d.]+-amd64-netinst\.iso)$",
                            sums, re.M).groups()
     iso = folder / name
-    if not iso.exists():
-        print(f"Downloading {name} (about 800 MB)")
+    if iso.exists():
+        print(f"Using {iso}, downloaded earlier", flush=True)
+    else:
+        print(f"Downloading {name} (about 800 MB)", flush=True)
         partial = iso.with_suffix(".partial")
-        with urllib.request.urlopen(DEBIAN + name) as web, partial.open("wb") as file:
-            shutil.copyfileobj(web, file, 2**20)
+        # -c continues a download that was interrupted
+        if subprocess.run(["wget", "-c", "-q", "--show-progress", "-O", partial,
+                           DEBIAN + name]).returncode:
+            sys.exit("ERROR: The download stopped. Run this again to continue it.")
         partial.rename(iso)
     digest = hashlib.sha256()
     with iso.open("rb") as file:
         while block := file.read(2**20):
             digest.update(block)
     if digest.hexdigest() != want:
-        sys.exit(f"ERROR: {iso} is damaged. Delete it and try again.")
+        iso.unlink()
+        sys.exit(f"ERROR: {iso} was damaged, so it was deleted. "
+                 "Run this again to download it.")
     return iso
 
 
@@ -115,8 +121,9 @@ def main():
     parser.add_argument("--answers", type=Path,
                         help="more preseed answers, for unattended tests only")
     args = parser.parse_args()
-    if not shutil.which("xorriso"):
-        sys.exit("ERROR: xorriso is missing. Run: sudo apt install xorriso")
+    for tool in "xorriso", "wget":
+        if not shutil.which(tool):
+            sys.exit(f"ERROR: {tool} is missing. Run: sudo apt install {tool}")
 
     iso = args.iso or download_debian(args.output.resolve().parent)
     preseed = (HERE / "preseed.cfg").read_bytes()
