@@ -6,10 +6,12 @@
                                      install Internet-in-a-Box if it is missing
   sudo wce-box add-zim FILE|URL...   add Kiwix content
   start-iiab [PORT|auto]             choose the classroom port and serve on it
+  share-iiab                         let other boxes copy the content of this one
+  copy-iiab                          copy the content of the box that shares
   sudo wce-box status                check that everything works
 
-"install" and "setup-iiab" can be run again after a failure; they continue where
-they stopped. "setup-iiab" and "start-iiab" run "wce-box setup" and "wce-box start".
+"install", "setup-iiab" and "copy-iiab" can be run again after a failure; they
+continue where they stopped. "setup-iiab" runs "wce-box setup", and so on.
 """
 # One file, standard library only: it must run on a freshly installed Debian.
 
@@ -72,11 +74,17 @@ IIAB = Path("/opt/iiab")
 VARS = Path("/etc/iiab/local_vars.yml")
 IIAB_DONE = Path("/etc/iiab/install-flags/iiab-complete")
 ZIMS = Path("/library/zims/content")
+KOLIBRI = Path("/library/kolibri")
+SHARES = {                      # what share-iiab offers: only public content
+    "zims": ZIMS,
+    "kolibri": KOLIBRI / "content",
+    "modules": Path("/library/www/html/modules"),
+}
 NET = Path("/sys/class/net")
 NM_PROFILE = "wce-classroom"
 SERVICE = "wce-box-dhcp-dns"
 POLL = 5            # seconds between checks of the port
-ONLINE_WAIT = 60    # seconds to wait for the internet
+ONLINE_WAIT = 60    # seconds to wait for the internet, or for a box that shares
 RECHECK = 60        # seconds between searches for other DHCP servers
 
 FREE, TAKEN, NO_CABLE = "free", "taken", "no cable"     # dhcp_probe results
@@ -140,26 +148,39 @@ def check_capacity():
         raise Error(f"Needs 2 GB of memory; found {mem_mb} MB.")
 
 
-def online():
+def answers(host, port):
     try:
-        socket.create_connection(("github.com", 443), timeout=5).close()
+        socket.create_connection((host, port), timeout=5).close()
         return True
     except OSError:
         return False
 
 
-def wait_for_internet():
-    """NetworkManager may need a moment to connect."""
-    if online():
-        return
-    say("Waiting for the internet. Connect a network cable, Wi-Fi or a USB adapter.")
+def online():
+    return answers("github.com", 443)
+
+
+def wait_until(ready, message):
+    """Wait for a connection, which NetworkManager may need a moment to make."""
+    if ready():
+        return True
+    say(message)
     end = time.monotonic() + ONLINE_WAIT
     while time.monotonic() < end:
         connect_idle_ports()
         time.sleep(2)
-        if online():
-            return
-    raise Error("No internet. Connect to the internet and run this again.")
+        if ready():
+            return True
+    return False
+
+
+def wait_for_internet(required=True):
+    if wait_until(online, "Waiting for the internet. Connect a network cable, "
+                          "Wi-Fi or a USB adapter."):
+        return
+    if required:
+        raise Error("No internet. Connect to the internet and run this again.")
+    print("No internet now.")
 
 
 def ask_size():
@@ -290,8 +311,8 @@ IdleAction=ignore
 
 
 def install_commands():
-    """setup-iiab and start-iiab, which only call wce-box."""
-    for name in "setup", "start":
+    """setup-iiab and so on, which only call wce-box."""
+    for name in "setup", "start", "share", "copy":
         path = BIN / f"{name}-iiab"
         path.write_text(f"""\
 #!/bin/sh
@@ -346,7 +367,8 @@ def cmd_install():
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     run("apt-get", "-q", "update")
     run("apt-get", "-qy", "-o", "Dpkg::Options::=--force-confold", "dist-upgrade")
-    run("apt-get", "-qy", "install", "git", "curl", "dnsmasq-base", "dnsutils")
+    run("apt-get", "-qy", "install", "git", "curl", "dnsmasq-base", "dnsutils",
+        "rsync")
     never_sleep()
     install_service()
     install_commands()
@@ -360,7 +382,7 @@ def cmd_setup():
         disable_debian_dnsmasq()
         say("Internet-in-a-Box is installed. The classroom network is off, so any "
             "port can be used for internet.")
-        wait_for_internet()
+        wait_for_internet(required=False)
     else:
         check_capacity()
         wait_for_internet()
@@ -378,6 +400,12 @@ def cmd_setup():
 
 def is_url(source):
     return source.startswith(("http://", "https://"))
+
+
+def check_space(what, size):
+    # Leave 3 GB so logs and Kolibri keep working.
+    if size + 3 * 10**9 > shutil.disk_usage(ZIMS).free:
+        raise Error(f"{what} needs {size // 10**6} MB; the disk is too full.")
 
 
 def download_size(url):
@@ -403,9 +431,7 @@ def add_zim(source):
         size = Path(source).stat().st_size
     else:
         raise Error(f"No such file: {source}")
-    # Leave 3 GB so logs and Kolibri keep working.
-    if size + 3 * 10**9 > shutil.disk_usage(ZIMS).free:
-        raise Error(f"{name} needs {size // 10**6} MB; the disk is too full.")
+    check_space(name, size)
     say(f"Adding {name} ({size // 10**6} MB)")
     if is_url(source):
         run("curl", "-fL", "--retry", "5", "-C", "-", "-o", partial, source)
@@ -423,6 +449,10 @@ def cmd_add_zim(*sources):
         wait_for_internet()
     for source in sources:
         add_zim(source)
+    show_content()
+
+
+def show_content():
     run("iiab-make-kiwix-lib")
     run("iiab-update-menus")        # show it on the home page
 
@@ -574,12 +604,18 @@ def connect_idle_ports(skip=None):
     """Connect the wired ports that have a cable but no connection.
 
     NetworkManager may have tried the classroom port first with its only
-    general profile, and left the port with internet unconnected.
+    general profile, and left the port with internet unconnected. Each port gets
+    a profile of its own, until the next reboot: sharing one would disconnect
+    the other port.
     """
     for port in wired_ports():
         state = output("nmcli", "-g", "GENERAL.STATE", "dev", "show", port)
         if port != skip and has_cable(port) and state.startswith("30 "):
-            succeeds("nmcli", "-w", "0", "dev", "connect", port)
+            profile = f"wce-{port}"
+            if not succeeds("nmcli", "con", "show", profile):
+                succeeds("nmcli", "con", "add", "save", "no", "type", "ethernet",
+                         "ifname", port, "con-name", profile)
+            succeeds("nmcli", "-w", "0", "con", "up", profile)
 
 
 def claim_port(port):
@@ -686,6 +722,106 @@ def stop_serving():
     delete_profile()
 
 
+# ---------------------------------------------------------------- share, copy
+
+def rsyncd_conf():
+    """rsync's server mode: no login, and only these folders can be read."""
+    conf = "read only = yes\nuse chroot = yes\nexclude = *.partial\n"
+    for name, folder in SHARES.items():
+        if folder.is_dir():
+            conf += f"[{name}]\npath = {folder}\n"
+    return conf
+
+
+def cmd_share():
+    if not (IIAB_DONE.exists() and read(RUN / "port")):
+        raise Error("This box is not serving. Run start-iiab, connect the cable, and "
+                    "check with: sudo wce-box status")
+    conf = RUN / "rsyncd.conf"
+    conf.write_text(rsyncd_conf())
+    say("Sharing the content of this box")
+    print("Connect the other box with a cable, directly or through a switch or the")
+    print("access point, and run there:  copy-iiab")
+    print("Several boxes can copy at the same time. Press Ctrl-C to stop sharing.")
+    try:
+        run("rsync", "--daemon", "--no-detach", f"--config={conf}",
+            f"--address={BOX_IP}", "--port=873", "--log-file=/dev/stdout")
+    except KeyboardInterrupt:
+        say("Stopped sharing")
+
+
+def folder_size(folder):
+    return sum(path.stat().st_size for path in folder.rglob("*") if path.is_file())
+
+
+def merge(source, target):
+    """Move the files of one folder into another, for the owner of the other."""
+    owner = target.stat()
+    for path in sorted(source.rglob("*")):      # a folder comes before its files
+        new = target / path.relative_to(source)
+        if path.is_dir():
+            if new.is_dir():
+                continue
+            new.mkdir()
+        else:
+            os.replace(path, new)
+        os.chown(new, owner.st_uid, owner.st_gid)
+    shutil.rmtree(source)
+
+
+def rsync_command(name, incoming, *options):
+    # A file that is only partly here continues where it stopped (--inplace).
+    # ZIM names contain a date, so name and size are enough to know them.
+    return ["rsync", "-rt", "--inplace", f"--compare-dest={SHARES[name]}",
+            "--contimeout=10", "--timeout=300", *options,
+            *(["--size-only"] if name == "zims" else []),
+            f"rsync://{BOX_IP}/{name}/", f"{incoming}/"]
+
+
+def cmd_copy():
+    if not IIAB_DONE.exists():
+        raise Error("Internet-in-a-Box is not installed yet. Run setup-iiab first.")
+    if succeeds("systemctl", "is-enabled", SERVICE):
+        raise Error("This box serves a classroom. The box that shares needs "
+                    "share-iiab instead. To copy to this one, run setup-iiab first.")
+    if not wait_until(lambda: answers(BOX_IP, 873),
+                      "Looking for the box that shares. Run share-iiab there, and "
+                      "connect the cable."):
+        raise Error("Found no box that shares. Check the cable, and run this again.")
+
+    shared = output("rsync", "--contimeout=10", f"rsync://{BOX_IP}/").split()
+    # Files arrive next to their folder, so that no half file is ever used.
+    todo = {name: folder.with_name(f"{folder.name}.incoming")
+            for name, folder in SHARES.items() if name in shared and folder.is_dir()}
+    size = 0
+    for name, incoming in todo.items():
+        incoming.mkdir(exist_ok=True)
+        stats = run(*rsync_command(name, incoming, "-n", "--stats", "--no-h"),
+                    stdout=subprocess.PIPE, text=True).stdout
+        new = int(re.search(r"^Total transferred file size: (\d+)", stats, re.M)[1])
+        size += max(0, new - folder_size(incoming))
+    check_space("The content", size)
+    say(f"Copying {size // 10**6} MB")
+    new_lessons = False
+    for name, incoming in todo.items():
+        print(f"{name}:")
+        run(*rsync_command(name, incoming, "--info=progress2"))
+        if name == "kolibri" and folder_size(incoming):
+            new_lessons = True
+        merge(incoming, SHARES[name])
+    if new_lessons:
+        say("Adding the lessons to Kolibri")
+        run("systemctl", "stop", "kolibri")
+        try:
+            run("runuser", "-u", "kolibri", "--", "env", f"KOLIBRI_HOME={KOLIBRI}",
+                "kolibri", "manage", "scanforcontent")
+        finally:
+            run("systemctl", "start", "kolibri")
+    show_content()
+    say("Copied. Unplug this box from the other one, connect it to its own access "
+        "point, and run:  start-iiab")
+
+
 # ---------------------------------------------------------------- status
 
 def http_status(url):
@@ -745,6 +881,8 @@ COMMANDS = {
     "add-zim": (cmd_add_zim, None),
     "setup": (cmd_setup, 0),                # setup-iiab
     "start": (cmd_start, 1),                # start-iiab
+    "share": (cmd_share, 0),                # share-iiab
+    "copy": (cmd_copy, 0),                  # copy-iiab
     "status": (cmd_status, 0),
     "serve": (cmd_serve, 0),                # run by the service
 }

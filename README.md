@@ -111,6 +111,28 @@ school, without internet.
 Kolibri lessons are added in Kolibri itself, at `http://box/kolibri`. IIAB's
 administration page is `http://box/admin` (user `iiab-admin`).
 
+### Copy the content from another box
+
+When one box has all its content, other boxes can copy it over a cable, without
+downloading it again. The new box needs steps 1 and 2 first.
+
+1. **On the finished box**, run `start-iiab` if it is not serving yet. Then:
+
+       share-iiab
+
+2. **Connect the new box** to it with a network cable, directly or through a switch.
+3. **On the new box:**
+
+       copy-iiab
+
+It copies the ZIM files, Kolibri lessons and other content modules that the new box
+does not have, but no student accounts or passwords. If it stops halfway, run it
+again; it continues where it stopped. Several boxes can copy at the same time through
+a switch.
+
+When it is done, press Ctrl-C on the finished box, unplug the new box, and go on with
+step 4 there.
+
 ## Step 4: Start the classroom
 
 **Set up the access point first.** The box gives out the network addresses, so the
@@ -147,6 +169,8 @@ Every line should say `ok`.
 | `sudo wce-box status` | Check that everything works |
 | `sudo wce-box add-zim FILE-or-URL` | Add content |
 | `start-iiab` | Choose the classroom port, and serve now and at every boot |
+| `share-iiab` | Let other boxes copy the content of this one, until you press Ctrl-C |
+| `copy-iiab` | Copy the content of the box that shares |
 | `setup-iiab` | Stop serving, so the port can be used for internet. Installs Internet-in-a-Box if it is missing |
 
 After `setup-iiab`, run `start-iiab` before giving the box back to the school.
@@ -188,6 +212,10 @@ go on with step 3.
   service does this job.
 - **DHCP safety.** The service serves only where no other DHCP server answers,
   checks again about once a minute, and stops if one appears.
+- **Copying content.** `share-iiab` runs rsync's server mode on `10.10.10.10`, port
+  873: no login and no encryption, read-only, and only the folders in `SHARES` in
+  `wce-box`. Anyone on the classroom network can read them while it runs. `copy-iiab`
+  collects the files in `*.incoming` folders and moves them into place when complete.
 - **IIAB version.** Pinned by the `*_COMMIT` lines at the top of `wce-box`. After
   changing them, test a complete installation on a freshly installed computer.
 - **USB image.** `make-usb.sh` runs `debian-usb/make-image` and writes the result
@@ -204,8 +232,8 @@ go on with step 3.
   for `start-iiab`.
 - **Code.** `wce-box` is one Python file that uses only the standard library, so
   it runs on a freshly installed Debian. `install.sh` only makes sure Python is
-  there, then runs `wce-box install`, which also creates `setup-iiab` and
-  `start-iiab`. Those only run `wce-box setup` and `wce-box start`. To use your own copy of `wce-box`, put it in
+  there, then runs `wce-box install`, which also creates `setup-iiab`,
+  `start-iiab`, `share-iiab` and `copy-iiab`. Those only run `wce-box setup` and so on. To use your own copy of `wce-box`, put it in
   the same folder as `install.sh`.
 - **Tests.** `python3 -m unittest discover tests` runs anywhere. On an installed
   box, `sudo tests/serve_test.py` tests the DHCP and DNS service over a virtual
@@ -220,5 +248,6 @@ Still to test:
 - The USB image on a real laptop, especially its Wi-Fi during installation
 - A real USB network adapter
 - Internet-in-a-Box in size medium or large
+- `share-iiab` and `copy-iiab` between two boxes
 - Student devices on the Wi-Fi of a real access point (the access point itself
   gets an address from the box)

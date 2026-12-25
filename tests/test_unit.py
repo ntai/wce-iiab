@@ -76,6 +76,21 @@ class Size(unittest.TestCase):
             self.ask(IIAB_SIZE="huge")
 
 
+class Copy(unittest.TestCase):
+    def test_merge(self):
+        with tempfile.TemporaryDirectory() as name:
+            old, new = Path(name) / "content", Path(name) / "content.incoming"
+            for file, text in {old / "a/1": "keep", old / "a/2": "old",
+                               new / "a/2": "new", new / "b/c/3": "new"}.items():
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(text)
+            box.merge(new, old)
+            self.assertFalse(new.exists())
+            self.assertEqual({str(p.relative_to(old)): p.read_text()
+                              for p in old.rglob("*") if p.is_file()},
+                             {"a/1": "keep", "a/2": "new", "b/c/3": "new"})
+
+
 class Vars(unittest.TestCase):
     def test_set_vars(self):
         text = "a: 1  # note\n#b: 5\nab: 2\nlast: 3"
