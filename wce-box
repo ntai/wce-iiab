@@ -2,19 +2,24 @@
 """wce-box: turn a Debian 13 laptop into an offline classroom server.
 
   sudo ./wce-box install             install the tools and the commands below
-  setup-iiab                         stop serving, connect to the internet, and
-                                     install Internet-in-a-Box if it is missing
+  setup-iiab                         turn the classroom network off, connect to
+                                     the internet, and install Internet-in-a-Box
+                                     if it is missing
   sudo wce-box add-zim FILE|URL...   add Kiwix content
-  start-iiab [PORT|auto]             choose the classroom port and serve on it
+  start-iiab [PORT|auto]             start the network role chosen on the admin page
   share-iiab                         let other boxes copy the content of this one
   copy-iiab                          copy the content of the box that shares
   sudo wce-box status                check that everything works
 
 "install", "setup-iiab" and "copy-iiab" can be run again after a failure; they
 continue where they stopped. "setup-iiab" runs "wce-box setup", and so on.
+
+The network is Internet-in-a-Box's own. Its admin page chooses the role; start-iiab
+has IIAB set it up, and adds what IIAB leaves out for a cabled access point.
 """
 # One file, standard library only: it must run on a freshly installed Debian.
 
+import contextlib
 import getpass
 import json
 import os
@@ -25,6 +30,7 @@ import re
 import select
 import shutil
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -36,8 +42,6 @@ from pathlib import Path
 BOX_NAME = "box"
 BOX_DOMAIN = os.environ.get("BOX_DOMAIN", "wce-classroom.org")
 BOX_IP = "10.10.10.10"          # IIAB's default address
-DHCP_FIRST = "10.10.10.50"      # .1-.49 stay free for access points, printers
-DHCP_LAST = "10.10.10.250"
 
 # IIAB versions this script was tested with.
 IIAB_COMMITS = {
@@ -49,8 +53,8 @@ IIAB_VARS = {
     "iiab_hostname": BOX_NAME,
     "iiab_domain": BOX_DOMAIN,
     "lan_ip": BOX_IP,
-    # wce-box runs the classroom network. IIAB picks its LAN port from whatever
-    # has internet at install time, which is wrong on a one-port laptop.
+    # start-iiab turns this on. During the installation the only port may be the
+    # one with internet.
     "network_enabled": False,
     "hostapd_enabled": False,
     # Not useful in an offline classroom
@@ -62,17 +66,19 @@ IIAB_VARS = {
     "matomo_enabled": False,
 }
 
-SIZES = {"1": "small", "2": "medium", "3": "large"}     # IIAB's sets of apps
-
 SELF = Path("/usr/local/sbin/wce-box")
 BIN = Path("/usr/local/bin")
 CONF = Path("/etc/wce-box")
 RUN = Path("/run/wce-box")
-LEASES = Path("/var/lib/wce-box/leases")
+SYSTEMD = Path("/etc/systemd/system")
+LEASES = Path("/var/lib/misc/dnsmasq.leases")
 LOG = Path("/var/log/wce-box-install.log")
 IIAB = Path("/opt/iiab")
 VARS = Path("/etc/iiab/local_vars.yml")
+INI = Path("/etc/iiab/iiab.ini")
+ENV = Path("/etc/iiab/iiab.env")
 IIAB_DONE = Path("/etc/iiab/install-flags/iiab-complete")
+JOBS = Path("/opt/admin/cmdsrv")         # the admin page's jobs, in cmdsrv.*.db
 ZIMS = Path("/library/zims/content")
 KOLIBRI = Path("/library/kolibri")
 SHARES = {                      # what share-iiab offers: only public content
@@ -81,10 +87,21 @@ SHARES = {                      # what share-iiab offers: only public content
     "modules": Path("/library/www/html/modules"),
 }
 NET = Path("/sys/class/net")
-NM_PROFILE = "wce-classroom"    # the classroom port, while serving
-NM_WIRED = "wce-wired"          # every other wired port
-SERVICE = "wce-box-dhcp-dns"
-POLL = 5            # seconds between checks of the port
+NM_WIRED = "wce-wired"          # every wired port but the classroom's
+BRIDGE = "br0"                  # IIAB's classroom network, holding its ports
+GUARD = "wce-box-guard"
+ROLES = {                       # as the admin page saves them: as it shows them
+    "LanController": "LAN Controller",
+    "Gateway": "Gateway",
+    "Appliance": "Appliance",
+}
+# What wce-box adds to IIAB's network
+PORTS_CONF = Path("/etc/systemd/network/10-wce-classroom.network")
+NM_CONF = Path("/etc/NetworkManager/conf.d/wce-classroom.conf")
+DNS_CONF = Path("/etc/dnsmasq.d/wce-box.conf")
+IIAB_DNS_CONF = Path("/etc/dnsmasq.d/dnsmasq-iiab")
+PROBE_CONF = SYSTEMD / "dnsmasq.service.d/wce-box.conf"
+POLL = 5            # seconds between looks at the cable
 ONLINE_WAIT = 60    # seconds to wait for the internet, or for a box that shares
 RECHECK = 60        # seconds between searches for other DHCP servers
 
@@ -184,24 +201,6 @@ def wait_for_internet(required=True):
     print("No internet now.")
 
 
-def ask_size():
-    """Which of IIAB's sets of apps? IIAB's own installer would ask this."""
-    size = os.environ.get("IIAB_SIZE")
-    if size:
-        if size not in SIZES.values():
-            raise Error(f"IIAB_SIZE must be one of: {', '.join(SIZES.values())}.")
-        return size
-    if not sys.stdin.isatty():
-        return "small"
-    say("Which Internet-in-a-Box? This chooses the apps; content is added later.")
-    print("  1) Small   (recommended)")
-    print("  2) Medium  (more apps; takes longer, needs more disk)")
-    print("  3) Large   (all apps)")
-    while (answer := input("Choice [1]: ").strip() or "1") not in SIZES:
-        print("Type 1, 2 or 3.")
-    return SIZES[answer]
-
-
 def ask_password():
     if not sys.stdin.isatty():
         raise Error("Set BOX_ADMIN_PASSWORD, or run this in a terminal.")
@@ -252,9 +251,26 @@ def set_vars(text, values):
     return text
 
 
-def write_iiab_vars(size):
+def change_vars(**values):
+    """Change IIAB's settings, the same ones that its admin page changes."""
+    new = VARS.with_suffix(".new")
+    new.write_text(set_vars(VARS.read_text(), values))
+    new.rename(VARS)
+
+
+def iiab_var(name, default=""):
+    found = re.findall(rf"^{name}:[ \t]*([^#\n]*)", read(VARS), re.M)
+    return found[-1].strip().strip("'\"") if found else default
+
+
+def is_on(name):
+    return iiab_var(name).lower() in ("true", "yes", "on", "1")
+
+
+def write_iiab_vars():
     VARS.parent.mkdir(parents=True, exist_ok=True)
-    text = (IIAB / f"iiab/vars/local_vars_{size}.yml").read_text()
+    # IIAB's smallest set of apps. The admin page adds the apps that content needs.
+    text = (IIAB / "iiab/vars/local_vars_small.yml").read_text()
     new = VARS.with_suffix(".new")
     new.write_text(set_vars(text, IIAB_VARS))
     new.rename(VARS)
@@ -279,13 +295,12 @@ def run_iiab_installer():
 
 
 def install_iiab():
-    # Ask everything first, so that nobody has to wait for a question.
-    size = None if VARS.exists() else ask_size()
+    # Ask first, so that nobody has to wait for the question.
     create_console_user()
     say("Installing what Internet-in-a-Box needs")
     clone_iiab()
-    if size:
-        write_iiab_vars(size)
+    if not VARS.exists():
+        write_iiab_vars()
     say(f"Installing Internet-in-a-Box. This can take an hour or more. Log: {LOG}")
     for attempt in 1, 2, 3:
         run_iiab_installer()
@@ -319,36 +334,27 @@ def install_commands():
 #!/bin/sh
 # Part of wce-box. See: wce-box help
 [ "$(id -u)" -eq 0 ] && exec {SELF} {name} "$@"
-exec sudo --preserve-env=BOX_DOMAIN,BOX_PORT,BOX_ADMIN_PASSWORD,IIAB_SIZE \\
+exec sudo --preserve-env=BOX_DOMAIN,BOX_PORT,BOX_ADMIN_PASSWORD \\
     {SELF} {name} "$@"
 """)
         path.chmod(0o755)
 
 
-def disable_debian_dnsmasq():
-    """IIAB installs Debian's own dnsmasq service, which would compete with ours."""
-    succeeds("systemctl", "disable", "-q", "--now", "dnsmasq")
-    succeeds("systemctl", "reset-failed", "dnsmasq")
-
-
-def install_service():
+def install_self():
+    """Install this file, and the service that runs "wce-box guard"."""
     CONF.mkdir(parents=True, exist_ok=True)
-    LEASES.parent.mkdir(parents=True, exist_ok=True)
-    shutil.chown(LEASES.parent, "dnsmasq")
     me = Path(__file__).resolve()
     if me != SELF:
         new = SELF.with_suffix(".new")
         shutil.copyfile(me, new)
         new.chmod(0o755)
         new.rename(SELF)
-    Path(f"/etc/systemd/system/{SERVICE}.service").write_text(f"""\
+    (SYSTEMD / f"{GUARD}.service").write_text(f"""\
 [Unit]
-Description=Classroom DHCP and DNS (wce-box)
-After=NetworkManager.service
-StartLimitIntervalSec=0
+Description=Stop the classroom DHCP server where there is another one (wce-box)
 
 [Service]
-ExecStart={SELF} serve
+ExecStart={SELF} guard
 Restart=always
 RestartSec=10
 
@@ -356,8 +362,20 @@ RestartSec=10
 WantedBy=multi-user.target
 """)
     run("systemctl", "daemon-reload")
-    disable_debian_dnsmasq()
-    run("systemctl", "try-restart", SERVICE)    # use the new version if running
+    run("systemctl", "try-restart", GUARD)      # use the new version if running
+
+
+def remove_old_service():
+    """Until December 2026 wce-box ran a DHCP server of its own."""
+    unit = SYSTEMD / "wce-box-dhcp-dns.service"
+    if not unit.exists():
+        return
+    if succeeds("systemctl", "is-enabled", unit.stem):
+        say("This box served the classroom in the old way. Run start-iiab again.")
+    succeeds("systemctl", "disable", "-q", "--now", unit.stem)
+    unit.unlink()
+    succeeds("nmcli", "con", "delete", "wce-classroom")
+    run("systemctl", "daemon-reload")
 
 
 def cmd_install():
@@ -368,20 +386,23 @@ def cmd_install():
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     run("apt-get", "-q", "update")
     run("apt-get", "-qy", "-o", "Dpkg::Options::=--force-confold", "dist-upgrade")
-    run("apt-get", "-qy", "install", "git", "curl", "dnsmasq-base", "dnsutils",
-        "rsync")
+    # IIAB's network setup needs networkd-dispatcher, but does not install it.
+    run("apt-get", "-qy", "install", "git", "curl", "dnsutils", "rsync",
+        "networkd-dispatcher")
     never_sleep()
     add_wired_profile()
-    install_service()
+    install_self()
     install_commands()
     say("Installed. Next, with internet:  setup-iiab")
+    remove_old_service()
 
 
 def cmd_setup():
     """Leave the classroom network, and install IIAB from the internet."""
-    stop_serving()
+    remove_old_service()
+    release_network()
     if IIAB_DONE.exists():
-        disable_debian_dnsmasq()
+        change_vars(network_enabled=False)
         say("Internet-in-a-Box is installed. The classroom network is off, so any "
             "port can be used for internet.")
         wait_for_internet(required=False)
@@ -390,8 +411,11 @@ def cmd_setup():
         wait_for_internet()
         os.environ["DEBIAN_FRONTEND"] = "noninteractive"
         install_iiab()
-        disable_debian_dnsmasq()
+        release_network()       # IIAB starts Debian's dnsmasq service
         say("Internet-in-a-Box is installed. Restart the computer.")
+    if chosen_role() not in ROLES:
+        # Without a choice the admin page shows, and saves, IIAB's guess.
+        change_vars(gui_desired_network_role="LanController")
     print("""\
   Add content:  in a browser on this computer, http://box/admin  (user iiab-admin)
      or here:  sudo wce-box add-zim FILE-or-URL
@@ -511,8 +535,6 @@ def ask_port(wanted=None):
         if port == uplink:
             notes.append("internet now")
         print(f"  {number}) {port}  ({', '.join(notes)})")
-    if not ports:
-        print("  This computer has no wired port now. A USB adapter can be added later.")
     print("  a) Find it automatically at every boot, including USB adapters")
     choices = {str(number): port for number, port in enumerate(ports, 1)}
     choices.update({"": "auto", "a": "auto"})
@@ -521,18 +543,15 @@ def ask_port(wanted=None):
     save_port(choices[answer])
 
 
-def candidate_ports():
-    """Ports to try, best first.
-
-    A chosen port that is gone (a replaced USB adapter gets a new name) falls
-    back to automatic.
-    """
+def classroom_ports():
+    """The ports that go to the classroom now."""
     ports = wired_ports()
     wanted = read(CONF / "port", "auto")
-    if wanted in ports:
-        return [wanted]
+    if wanted != "auto":
+        return [wanted] if wanted in ports else []
+    # Not the one with internet, unless there is no other.
     uplink = uplink_port()
-    return sorted((p for p in ports if p != uplink), key=lambda p: not is_usb(p))
+    return [port for port in ports if port != uplink] or ports
 
 
 # ---------------------------------------------------------------- DHCP probe
@@ -595,12 +614,35 @@ def dhcp_probe(port):
     return FREE
 
 
-# ---------------------------------------------------------------- serving
+def cmd_probe():
+    """Run before IIAB's dnsmasq starts; failing keeps it from starting."""
+    if dhcp_probe(BRIDGE) == TAKEN:
+        print("Not serving: that network has its own DHCP server")
+        return 1
+    return 0
 
-def delete_profile():
-    if succeeds("nmcli", "con", "show", NM_PROFILE):
-        run("nmcli", "-t", "con", "delete", NM_PROFILE)
 
+def cmd_guard():
+    """The service: keep IIAB's DHCP server off networks that have another one."""
+    next_probe, had_cable = 0, False
+    while True:
+        cable = has_cable(BRIDGE)
+        if cable and (not had_cable or time.monotonic() >= next_probe):
+            serving = succeeds("systemctl", "is-active", "dnsmasq")
+            taken = dhcp_probe(BRIDGE) == TAKEN
+            if serving and taken:
+                print("Another DHCP server appeared; stopping ours")
+                succeeds("systemctl", "stop", "dnsmasq")
+            elif not serving and not taken:
+                print("No other DHCP server; starting ours")
+                succeeds("systemctl", "reset-failed", "dnsmasq")
+                succeeds("systemctl", "start", "dnsmasq")
+            next_probe = time.monotonic() + RECHECK
+        had_cable = cable
+        time.sleep(POLL)
+
+
+# ---------------------------------------------------------------- network
 
 def add_wired_profile():
     """Let every wired port connect by itself, also after a reboot.
@@ -615,117 +657,181 @@ def add_wired_profile():
             "connection.autoconnect-retries", "0")
 
 
-def connect_idle_ports(skip=None):
+def connect_idle_ports():
     """Connect the wired ports that have a cable but no connection."""
     add_wired_profile()
     for port in wired_ports():
         state = output("nmcli", "-g", "GENERAL.STATE", "dev", "show", port)
-        if port != skip and has_cable(port) and state.startswith("30 "):
+        if has_cable(port) and state.startswith("30 "):
             succeeds("nmcli", "-w", "0", "con", "up", NM_WIRED, "ifname", port)
 
 
-def claim_port(port):
-    """Give the port the classroom address."""
-    if output("nmcli", "-g", "connection.interface-name",
-              "con", "show", NM_PROFILE) != port:
-        delete_profile()
-        run("nmcli", "-t", "con", "add", "type", "ethernet",
-            "ifname", port, "con-name", NM_PROFILE,
-            "ipv4.method", "manual", "ipv4.addresses", f"{BOX_IP}/24",
-            "ipv4.never-default", "yes", "ipv6.method", "disabled",
-            "connection.autoconnect", "yes",
-            "connection.autoconnect-priority", "100")
-    run("nmcli", "-t", "con", "up", NM_PROFILE)
-    connect_idle_ports(port)
+def chosen_role():
+    return iiab_var("gui_desired_network_role")
 
 
-def dnsmasq_conf(port):
+def running_role():
+    """The role IIAB set up last, or "" if its network is off."""
+    if not is_on("network_enabled"):
+        return ""
+    found = re.search(r"^iiab_network_mode_applied *= *(\w+)", read(INI), re.M)
+    return found[1] if found else ""
+
+
+def ports_conf(match):
     return f"""\
-interface={port}
-except-interface=lo
-bind-dynamic
-user=dnsmasq
-no-resolv
-no-hosts
-domain={BOX_DOMAIN}
-# host-record, not address=: an IPv6 lookup must not say the name is missing.
-host-record={BOX_NAME},{BOX_NAME}.lan,{BOX_NAME}.{BOX_DOMAIN},{BOX_IP}
-# There is no internet: say "no such name" at once, so apps do not hang.
-address=/#/
-dhcp-authoritative
-dhcp-range={DHCP_FIRST},{DHCP_LAST},255.255.255.0,2h
-dhcp-leasefile={LEASES}
+# From wce-box: the ports of the classroom network
+[Match]
+{match}
+
+[Link]
+RequiredForOnline=no
+
+[Network]
+LinkLocalAddressing=no
+Bridge={BRIDGE}
 """
 
 
-def serve_on(port):
-    """Serve until the cable is pulled or another DHCP server shows up."""
-    claim_port(port)
-    conf = CONF / "dnsmasq.conf"
-    conf.write_text(dnsmasq_conf(port))
-    dnsmasq = subprocess.Popen(["/usr/sbin/dnsmasq", "--keep-in-foreground",
-                                f"--conf-file={conf}", "--pid-file"])
-    try:
-        (RUN / "port").write_text(port)
-        print(f"Serving the classroom on {port}")
-        next_probe = time.monotonic() + RECHECK
-        while dnsmasq.poll() is None and has_cable(port):
-            time.sleep(POLL)
-            if time.monotonic() >= next_probe:
-                if dhcp_probe(port) == TAKEN:
-                    print(f"Another DHCP server appeared on {port}; stopping")
-                    break
-                next_probe = time.monotonic() + RECHECK
-    finally:
-        (RUN / "port").unlink(missing_ok=True)
-        dnsmasq.terminate()
-        dnsmasq.wait()
-    print(f"Stopped serving on {port}")
+def claim_ports():
+    """Give the classroom ports to IIAB's bridge, now and at every boot.
+
+    IIAB itself bridges only Wi-Fi, or every wired port there is.
+    """
+    ports = classroom_ports()
+    if read(CONF / "port", "auto") == "auto":
+        # Also a USB adapter that is plugged in later
+        other = [port for port in wired_ports() if port not in ports]
+        match = "Type=ether\nKind=!*"
+        if other:
+            match += f"\nName=!{' '.join(other)}"
+        unmanaged = ["type:ethernet", *(f"except:interface-name:{p}" for p in other)]
+    else:
+        match = f"Name={' '.join(ports)}"
+        unmanaged = [f"interface-name:{port}" for port in ports]
+    unmanaged += [f"interface-name:{BRIDGE}", "interface-name:ap0"]
+    PORTS_CONF.write_text(ports_conf(match))
+    NM_CONF.write_text(f"[keyfile]\nunmanaged-devices={';'.join(unmanaged)}\n")
+    run("nmcli", "general", "reload", "conf")
+    for port in ports:
+        # NetworkManager lets go of a port only when told to
+        succeeds("nmcli", "dev", "set", port, "managed", "no")
+        succeeds("ip", "-4", "addr", "flush", "dev", port)
+        succeeds("ip", "link", "set", port, "up")
+    forget_old_uplink(ports)
 
 
-def cmd_serve():
-    """The service: wait for a usable port, as long as it takes."""
-    RUN.mkdir(parents=True, exist_ok=True)
-    (RUN / "port").unlink(missing_ok=True)      # left by a killed service
-    last = None
-    while True:
-        text = "Waiting for a wired port or USB network adapter with a cable"
-        for port in candidate_ports():
-            state = dhcp_probe(port)
-            if state == FREE:
-                try:
-                    serve_on(port)
-                    text = None
-                except subprocess.CalledProcessError as error:
-                    text = f"Cannot use {port}: {error}"
-                break
-            if state == TAKEN:
-                text = f"Not serving on {port}: that network has its own DHCP server"
-                delete_profile()        # let the port get a normal address
-        if text and text != last:
-            print(text)
-        last = text
-        time.sleep(POLL)
+def forget_old_uplink(ports):
+    """IIAB never uses a port for the classroom that once had the internet."""
+    text = read(ENV)
+    for port in ports:
+        text = re.sub(rf"^IIAB_WAN_DEVICE={re.escape(port)}$", "IIAB_WAN_DEVICE=none",
+                      text, flags=re.M)
+    ENV.write_text(text + "\n")
+
+
+def dns_conf(role):
+    host = iiab_var("iiab_hostname", BOX_NAME)
+    names = dict.fromkeys([BOX_NAME, f"{BOX_NAME}.lan", host, f"{host}.lan",
+                           f"{host}.{iiab_var('iiab_domain', BOX_DOMAIN)}"])
+    # host-record, not address=: an IPv6 lookup must not say the name is missing.
+    conf = f"# From wce-box\nhost-record={','.join(names)},{BOX_IP}\n"
+    if role == "LanController":
+        conf += ("# There is no internet: say \"no such name\" at once, so apps do "
+                 "not hang.\naddress=/#/\n")
+    return conf
+
+
+def forget_internet_names():
+    """Without a DNS server to ask, dnsmasq follows address=/#/ in dns_conf."""
+    text = re.sub(r"^server=.*\n", "", IIAB_DNS_CONF.read_text(), flags=re.M)
+    IIAB_DNS_CONF.write_text(text)
+    run("systemctl", "restart", "dnsmasq")
+
+
+def release_network():
+    """Undo IIAB's classroom network, so that Debian can use all ports.
+
+    IIAB does not do this when the role changes to Appliance.
+    """
+    succeeds("systemctl", "disable", "-q", "--now", GUARD)
+    succeeds("systemctl", "disable", "-q", "--now", "dnsmasq")
+    succeeds("systemctl", "reset-failed", "dnsmasq")
+    succeeds("systemctl", "disable", "-q", "--now", "systemd-networkd.socket",
+             "systemd-networkd.service")
+    for path in (PORTS_CONF, NM_CONF, DNS_CONF, PROBE_CONF,
+                 *PORTS_CONF.parent.glob("IIAB-*")):
+        path.unlink(missing_ok=True)
+    if (NET / BRIDGE).exists():
+        run("ip", "link", "delete", BRIDGE)
+    run("systemctl", "daemon-reload")
+    run("nmcli", "general", "reload", "conf")
+    for port in wired_ports():
+        succeeds("nmcli", "dev", "set", port, "managed", "yes")
+    connect_idle_ports()
+
+
+def run_iiab_network():
+    """Have IIAB set up the network. Its exit code does not tell of failures."""
+    with LOG.open("ab") as log:
+        done = subprocess.run(["./iiab-network"], cwd=IIAB / "iiab",
+                              env={**os.environ, "HOME": "/root"},
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT)
+        log.write(done.stdout)
+    if not re.search(rb"unreachable=0 +failed=0 ", done.stdout):
+        raise Error(f"Internet-in-a-Box could not set up its network. See {LOG}")
 
 
 def cmd_start(port=None):
-    """Serve the classroom, now and at every boot."""
+    """Set up the network role chosen on the admin page, now and at every boot."""
     if not IIAB_DONE.exists():
         raise Error("Internet-in-a-Box is not installed yet. Run setup-iiab first.")
-    ask_port(port)
-    delete_profile()
-    install_service()
-    run("systemctl", "enable", "-q", SERVICE)
-    run("systemctl", "restart", SERVICE)
-    say(f"Classroom port: {read(CONF / 'port')}. Students open http://{BOX_NAME}")
-    print("Serving starts once the port is connected to the access point, now and at")
-    print("every boot. Turn off the access point's own DHCP server.")
-    print("Check with: sudo wce-box status   Stop with: setup-iiab")
-
-
-def stop_serving():
-    succeeds("systemctl", "disable", "-q", "--now", SERVICE)
-    delete_profile()
+    role = chosen_role()
+    if role not in ROLES:
+        role = "LanController"
+        change_vars(gui_desired_network_role=role)
+    say(f"Network role: {ROLES[role]}  (to change it: http://{BOX_NAME}/admin, "
+        "Configure, Network Parameters)")
+    serves = role != "Appliance"
+    if serves:
+        if not wired_ports():
+            raise Error("This computer has no wired port. Plug in the USB network "
+                        "adapter, and run this again.")
+        ask_port(port)
+        for name in classroom_ports():
+            probed = BRIDGE if (NET / name / "master").exists() else name
+            if dhcp_probe(probed) == TAKEN:
+                raise Error(f"The network on {name} has its own DHCP server. Turn off "
+                            "DHCP on the access point, and run this again.")
+    remove_old_service()
+    release_network()
+    say("Setting up the network. This takes a minute or two.")
+    change_vars(network_enabled=True)
+    if serves:
+        claim_ports()
+        DNS_CONF.write_text(dns_conf(role))
+        PROBE_CONF.parent.mkdir(exist_ok=True)
+        PROBE_CONF.write_text(f"[Service]\nExecStartPre={SELF} probe\n")
+        run("systemctl", "daemon-reload")
+    run_iiab_network()
+    if serves:
+        if role == "LanController":
+            forget_internet_names()
+        # IIAB starts these now, but not at boot.
+        run("systemctl", "enable", "-q", "--now", "systemd-networkd")
+        run("systemctl", "disable", "-q", "systemd-networkd-wait-online")
+        run("systemctl", "enable", "-q", "--now", GUARD)
+    else:
+        release_network()
+    if running_role() != role:
+        reason = (" Gateway needs a second connection, with internet."
+                  if role == "Gateway" else "")
+        raise Error(f"Internet-in-a-Box set up {running_role() or 'nothing'} instead "
+                    f"of {role}.{reason}")
+    failed = show_network()
+    print("\nThis also happens at every boot. Check with: sudo wce-box status")
+    return failed
 
 
 # ---------------------------------------------------------------- share, copy
@@ -741,9 +847,10 @@ def rsyncd_conf():
 
 
 def cmd_share():
-    if not (IIAB_DONE.exists() and read(RUN / "port")):
+    if not has_address(BRIDGE):
         raise Error("This box is not serving. Run start-iiab, connect the cable, and "
                     "check with: sudo wce-box status")
+    RUN.mkdir(exist_ok=True)
     conf = RUN / "rsyncd.conf"
     conf.write_text(rsyncd_conf())
     say("Sharing the content of this box")
@@ -788,7 +895,7 @@ def rsync_command(name, incoming, *options):
 def cmd_copy():
     if not IIAB_DONE.exists():
         raise Error("Internet-in-a-Box is not installed yet. Run setup-iiab first.")
-    if succeeds("systemctl", "is-enabled", SERVICE):
+    if (NET / BRIDGE).exists():
         raise Error("This box serves a classroom. The box that shares needs "
                     "share-iiab instead. To copy to this one, run setup-iiab first.")
     if not wait_until(lambda: answers(BOX_IP, 873),
@@ -838,44 +945,143 @@ def http_status(url):
         return "no answer"
 
 
+def check(text, ok):
+    print(f"  {'ok  ' if ok else 'FAIL'}  {text}")
+    return not ok
+
+
+def has_address(port):
+    return f" {BOX_IP}/" in output("ip", "-4", "-o", "addr", "show", "dev", port)
+
+
+def addresses():
+    lines = output("ip", "-4", "-o", "addr", "show", "scope", "global").splitlines()
+    return [line.split()[3].partition("/")[0] for line in lines]
+
+
+def show_network():
+    """Compare the role chosen on the admin page with what really runs."""
+    say("Network")
+    chosen, running = chosen_role(), running_role()
+    if not running:
+        print("  off (start it with: start-iiab)")
+        return False
+    failed = check(f"role: {ROLES.get(running, running)}", running == chosen)
+    if failed:
+        print(f"        The admin page says {ROLES.get(chosen, 'nothing')}. "
+              "To use that, run: start-iiab")
+    serving = succeeds("systemctl", "is-active", "dnsmasq")
+    if running == "Appliance":
+        failed |= check("gives out no addresses" + ("  (run start-iiab)" if serving else ""),
+                        not serving)
+        for address in addresses():
+            print(f"  students open http://{address}")
+        print(f"  or, on many devices, http://{BOX_NAME}.local")
+        return failed
+
+    ports = [port for port in wired_ports() if (NET / port / "master").exists()]
+    cable = has_cable(BRIDGE)
+    failed |= check(f"classroom port: {', '.join(ports) or 'none'}"
+                    + ("" if cable else "  (connect the cable, and turn on the "
+                                        "access point)"), cable)
+    failed |= check(f"address {BOX_IP}", has_address(BRIDGE))
+    failed |= check("gives out addresses", serving)
+    if serving:
+        failed |= check(f"name '{BOX_NAME}' resolves",
+                        output("dig", "+short", "+time=2", "+tries=1",
+                               f"@{BOX_IP}", BOX_NAME) == BOX_IP)
+        print(f"  devices with an address: {len(read(LEASES).splitlines())}")
+    elif dhcp_probe(BRIDGE) == TAKEN:
+        print("        That network has its own DHCP server. Turn off DHCP on the "
+              "access point.")
+    else:
+        print("        Starting. Run this again in a minute.")
+    if running == "Gateway":
+        on = "IIAB_GATEWAY_ENABLED=True" in read(ENV).splitlines()
+        same = on == is_on("iiab_gateway_enabled")
+        failed |= check(f"internet for students: {'on' if on else 'off'}"
+                        + ("" if same else "  (the admin page says otherwise; to use "
+                                           "that, run: start-iiab)"), same)
+    return failed
+
+
+def admin_jobs():
+    """What the admin page was asked to install: {name: state}, oldest first."""
+    items = {}
+    for path in JOBS.glob("cmdsrv.*.db"):
+        with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+            rows = db.execute(
+                "SELECT cmd_msg, cmd_rowid, jobs.rowid, job_command, job_status "
+                "FROM jobs JOIN commands ON cmd_rowid = commands.rowid "
+                "ORDER BY jobs.rowid").fetchall()
+        for message, request, job, command, state in rows:
+            if not message.startswith(("INST-", "RUN-ANSIBLE")):
+                continue
+            # A new request for the same thing replaces the old one.
+            item = items.get(message)
+            if not item or item["request"] != request:
+                items.pop(message, None)
+                item = items[message] = {"request": request, "states": [],
+                                         "name": job_name(message, command)}
+            if state in ("STARTED", "RESTARTED"):
+                item["name"] += progress(job)
+            item["states"].append(state)
+    return [(item["name"], item_state(item["states"])) for item in items.values()]
+
+
+def job_name(message, command):
+    if message.startswith("RUN-ANSIBLE"):
+        return "apps"
+    url = re.search(r"https?://\S+", command)
+    if url:
+        return url[0].rsplit("/", 1)[-1]
+    return " ".join(re.findall(r'"([^"]+)"', message)[-1:]) or message
+
+
+def progress(job):
+    """How far a download is, from the output of its wget."""
+    found = re.findall(r" (\d+%) ", read(f"/tmp/job-{job}"))
+    return f"  {found[-1]}" if found else ""
+
+
+def item_state(states):
+    if set(states) & {"FAILED", "CANCELLED"}:
+        return "failed"
+    if set(states) == {"SUCCEEDED"}:
+        return "done"
+    return "now" if set(states) - {"SCHEDULED", "SUCCEEDED"} else "waiting"
+
+
+def show_jobs():
+    try:
+        jobs = admin_jobs()
+    except sqlite3.Error as error:
+        print(f"  downloads: cannot tell ({error})")
+        return
+    if not jobs:
+        return
+    names = {state: [name for name, its in jobs if its == state]
+             for state in ("done", "now", "waiting", "failed")}
+    print("  from the admin page: " + ", ".join(
+        f"{len(found)} {'in progress' if state == 'now' else state}"
+        for state, found in names.items() if found))
+    for name in names["now"]:
+        print(f"    in progress: {name}")
+    for name in names["failed"]:
+        print(f"    failed: {name}  (choose it again on the admin page)")
+
+
 def cmd_status():
     """Print the checks; the result is the exit code."""
-    failed = False
-
-    def check(text, ok):
-        nonlocal failed
-        failed = failed or not ok
-        print(f"  {'ok  ' if ok else 'FAIL'}  {text}")
-
     say("Internet-in-a-Box")
-    check("installed", IIAB_DONE.exists())
+    failed = check("installed", IIAB_DONE.exists())
     for path in "/home/", "/kiwix/", "/kolibri/", "/admin/":
         code = http_status(f"http://localhost{path}")
-        check(f"http://{BOX_NAME}{path} ({code})", code == 200)
+        failed |= check(f"http://{BOX_NAME}{path} ({code})", code == 200)
     free_gb = shutil.disk_usage("/").free // 2**30
     print(f"  content: {len(list(ZIMS.glob('*.zim')))} ZIM file(s); {free_gb} GB disk free")
-
-    say("Classroom network")
-    if not succeeds("systemctl", "is-enabled", SERVICE):
-        print("  off (start it with: start-iiab)")
-        return failed
-    print(f"  chosen port: {read(CONF / 'port')}")
-    port = read(RUN / "port")
-    if not succeeds("systemctl", "is-active", SERVICE):
-        check("serving (not running; run start-iiab)", False)
-    elif not port:
-        check("serving", False)
-        print("       ", output("journalctl", "-u", SERVICE, "-n", "1",
-                                "--no-pager", "-o", "cat"))
-    else:
-        check(f"serving on {port}", True)
-        check(f"address {BOX_IP} on {port}",
-              f" {BOX_IP}/" in output("ip", "-4", "-o", "addr", "show", "dev", port))
-        check(f"name '{BOX_NAME}' resolves",
-              output("dig", "+short", "+time=2", "+tries=1",
-                     f"@{BOX_IP}", BOX_NAME) == BOX_IP)
-        print(f"  devices with an address: {len(read(LEASES).splitlines())}")
-    return failed
+    show_jobs()
+    return failed | show_network()
 
 
 # ---------------------------------------------------------------- main
@@ -888,7 +1094,8 @@ COMMANDS = {
     "share": (cmd_share, 0),                # share-iiab
     "copy": (cmd_copy, 0),                  # copy-iiab
     "status": (cmd_status, 0),
-    "serve": (cmd_serve, 0),                # run by the service
+    "guard": (cmd_guard, 0),                # run by the service wce-box-guard
+    "probe": (cmd_probe, 0),                # run by the service dnsmasq
 }
 
 
