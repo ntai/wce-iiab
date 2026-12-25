@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Test the classroom DHCP/DNS service over a virtual cable.
 
-Touches no real network port. Run on a box after "wce-box install":
+Touches no real network port. Run on a box after "setup-iiab":
     sudo tests/serve_test.py
 """
 import os

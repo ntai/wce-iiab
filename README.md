@@ -1,100 +1,106 @@
 # wce-box
 
 Turns a laptop or PC into an offline classroom server running
-[Internet-in-a-Box](https://internet-in-a-box.org) (IIAB). Students join the
-classroom Wi-Fi and open **http://box**. No internet is needed in the classroom.
+[Internet-in-a-Box](https://internet-in-a-box.org). Students join the classroom
+Wi-Fi and open **http://box**. No internet is needed in the classroom.
 
     students' devices ~~Wi-Fi~~ access point --cable-- box
 
-You need internet only while preparing the box. **Load all content before
-shipping it.**
+## Quick start
 
-## What you need
+You need a computer with Debian or Ubuntu, a USB stick, the computer that becomes
+the box, and a Wi-Fi access point. Stay connected to the internet until step 4.
 
-- A 64-bit PC with 2 GB of memory or more, and at least 20 GB of free disk
-  space plus room for content
-- A Wi-Fi access point and a network cable
-- A wired network port, or a USB network adapter. The adapter can be added
-  after installation.
-- To make the USB stick: a USB stick (1 GB or larger), and a computer with Linux
-  (Debian or Ubuntu), internet, and 2 GB of free disk space
-
-## Make the USB stick
-
-Do this once, on your own computer. The same stick works for many boxes. Put the
-stick in, open a terminal and type:
+**Step 1. Make the USB stick.** Put the stick in your own computer, open a terminal
+and type the line below. ⚠️ This erases everything on the stick.
 
     wget -qO- https://raw.githubusercontent.com/ntai/wce-iiab/main/make-usb.sh | bash
 
-This downloads the Debian installer (about 800 MB) from debian.org, makes
+**Step 2. Install the box.** Start the other computer from the USB stick and choose
+**Classroom box**. ⚠️ This erases everything on that computer.
+
+Then log in as `wce`. A window opens and installs the rest. Answer its questions,
+and press Enter at the end to restart.
+
+**Step 3. Add content.** Copy the address of a file from
+<https://download.kiwix.org/zim/>, open a terminal on the box, and type:
+
+    sudo wce-box add-zim ADDRESS
+
+**Step 4. Start the classroom.** Turn off DHCP on the access point
+([how](#step-4-start-the-classroom)), connect it to the box with a cable, and type:
+
+    start-iiab
+
+Join the Wi-Fi with a phone and open **http://box**. Done!
+
+*Stuck? Each step is explained below. See also
+[If something is wrong](#if-something-is-wrong).*
+
+---
+
+# The steps explained
+
+## What you need
+
+- For the box: a 64-bit PC with 2 GB of memory or more, and at least 20 GB of
+  free disk space plus room for content
+- A Wi-Fi access point and a network cable
+- A wired network port on the box, or a USB network adapter. The adapter can be
+  added after installation.
+- For the USB stick: a stick of 1 GB or larger, and a computer with Debian or
+  Ubuntu, internet, and 2 GB of free disk space
+
+## Step 1: Make the USB stick
+
+Do this once. The same stick works for many boxes.
+
+The command downloads the Debian installer (about 800 MB) from debian.org, makes
 `wce-debian.iso` from it, and asks which USB stick to write it to. It then
-**erases everything on that stick.** The installer includes the firmware that
-most Wi-Fi cards need.
+**erases everything on that stick**, so check its size and name first. The
+installer includes the firmware that most Wi-Fi cards need.
 
 The files stay in `~/wce-usb`, so making another stick is quick. Delete that
 folder when you are done.
 
-## Prepare the box
+## Step 2: Install the box
 
-1. **Install Debian 13** from the classroom USB stick. This **erases
-   everything on the computer.**
+**Debian**
 
-   1. If you have no classroom USB stick yet, [make one](#make-the-usb-stick).
-   2. Connect the computer to the internet, with a cable if possible.
-   3. Start the computer from the USB stick. Most computers show a boot menu if
-      you press F12, F9 or Esc right after turning them on.
-   4. Choose **Classroom box (erases the disk)** and press Enter.
-   5. Choose a password for the user `wce`, and write it down.
-   6. Check the disk shown on the screen, then answer **Yes** to erase it.
+1. Connect the computer to the internet, with a cable if possible.
+2. Start it from the USB stick. Most computers show a boot menu if you press F12,
+   F9 or Esc right after turning them on.
+3. Choose **Classroom box (erases the disk)** and press Enter.
+4. Choose a password for the user `wce`, and write it down.
+5. Check the disk shown on the screen, then answer **Yes** to erase it.
+6. When the installation is complete, remove the USB stick, choose Continue, and
+   log in as `wce`.
 
-   The installer also asks for the Wi-Fi network if there is no cable, and which
-   disk to use if there are several. When it says the installation is complete,
-   remove the USB stick, choose Continue, and log in as `wce`.
+The installer also asks for the Wi-Fi network if there is no cable, and which disk
+to use if there are several.
 
-   *With the normal Debian installer instead:* leave the root password blank, so
-   that your user can run `sudo`, and choose the Xfce desktop, which brings
-   the NetworkManager that `wce-box` needs.
+**Internet-in-a-Box**
 
-2. **Run the install script.** Open a terminal and type:
+After you log in, a window opens by itself. It asks for:
 
-       sh install.sh
+- **The password of `wce`.** It stays invisible as you type.
+- **The size**: small, medium or large. This chooses the apps. Press Enter for
+  small.
+- **A new password for `iiab-admin`**, the administrator account. Write it down for
+  the school.
 
-   The classroom USB stick puts this file on the computer. After a normal Debian
-   installation, download it first:
+The rest runs by itself. Allow 15 minutes to over an hour. If it fails, press Enter
+to try again; it continues where it stopped. If you close the window, it opens again
+at the next login.
 
-       wget https://raw.githubusercontent.com/ntai/wce-iiab/main/install.sh
+The window runs two scripts: `install.sh` updates Debian and installs the tools of
+the box, and `setup-iiab` installs Internet-in-a-Box.
 
-   It installs Python if it is missing, then downloads and runs `wce-box`,
-   which does the rest. To use your own copy of `wce-box`, for example from a
-   USB stick, put it in the same folder as `install.sh`.
-
-   It asks two things:
-
-   - **Which wired port goes to the access point.** Choose `a` if you are
-     unsure or if the computer has no wired port yet. The box then looks for
-     one by itself, including USB adapters.
-   - **A password for `iiab-admin`**, the administrator account. Write it down
-     for the school.
-
-   The rest runs by itself. Allow 15 minutes to over an hour, depending on the
-   computer and internet speed. If it fails, run the same command again; it continues
-   where it stopped.
-
-3. **Restart:** `sudo reboot`
-
-4. **Add content** (see below).
-
-5. **Set up the access point** (see below), connect it, and check:
-
-       sudo wce-box status
-
-   Every line should say `ok`. Then join the Wi-Fi with a phone and open
-   `http://box`.
-
-## Add content
+## Step 3: Add content
 
 Content comes as `.zim` files: Wikipedia, dictionaries, books and more, in many
-languages. Browse them at <https://download.kiwix.org/zim/>.
+languages. Browse them at <https://download.kiwix.org/zim/>. Add as many as you
+like, **before the box goes to the school**, while it still has internet.
 
     sudo wce-box add-zim https://download.kiwix.org/zim/...    # download
     sudo wce-box add-zim /media/usb/file.zim                   # from a USB stick
@@ -105,9 +111,10 @@ school, without internet.
 Kolibri lessons are added in Kolibri itself, at `http://box/kolibri`. IIAB's
 administration page is `http://box/admin` (user `iiab-admin`).
 
-## Set up the access point
+## Step 4: Start the classroom
 
-The box gives out the network addresses, so the access point must not.
+**Set up the access point first.** The box gives out the network addresses, so the
+access point must not.
 
 1. Turn off the access point's own DHCP server, or set it to "access point" or
    "bridge" mode.
@@ -115,7 +122,15 @@ The box gives out the network addresses, so the access point must not.
    `10.10.10.10`, which is the box.
 3. Connect the box to one of its **LAN** ports, not the WAN/Internet port.
 
-The box starts serving within about a minute, and at every boot.
+**Then run `start-iiab`.** It asks which wired port goes to the access point. Choose
+`a` if you are unsure, or if the computer has no wired port yet. The box then looks
+for one by itself, including USB adapters.
+
+The box starts serving within about a minute, and at every boot. To check it:
+
+    sudo wce-box status
+
+Every line should say `ok`.
 
 ## In the classroom
 
@@ -131,10 +146,10 @@ The box starts serving within about a minute, and at every boot.
 |---|---|
 | `sudo wce-box status` | Check that everything works |
 | `sudo wce-box add-zim FILE-or-URL` | Add content |
-| `sudo wce-box go-live` | Choose the classroom port again, and serve |
-| `sudo wce-box maintenance` | Stop serving, so the port can be used for internet |
+| `start-iiab` | Choose the classroom port, and serve now and at every boot |
+| `setup-iiab` | Stop serving, so the port can be used for internet. Installs Internet-in-a-Box if it is missing |
 
-After `maintenance`, run `go-live` before giving the box back to the school.
+After `setup-iiab`, run `start-iiab` before giving the box back to the school.
 
 ## If something is wrong
 
@@ -144,11 +159,23 @@ Run `sudo wce-box status` first. Under "Classroom network" it may say:
 |---|---|
 | Waiting for a wired port or USB network adapter with a cable | Connect the cable and turn on the access point |
 | Not serving on ...: that network has its own DHCP server | Turn off DHCP on the access point. The box also says this, correctly, when plugged into a home or office network |
-| not started yet; reboot first | `sudo reboot` |
-| off (start it with ...) | `sudo wce-box go-live` |
+| off, or not running | `start-iiab` |
 
 For the service's history: `journalctl -u wce-box-dhcp-dns`.
 The installation log is `/var/log/wce-box-install.log`.
+
+## Without the classroom USB stick
+
+You can also use the normal Debian 13 installer. Leave the root password blank, so
+that your user can run `sudo`, and choose the Xfce desktop, which brings the
+NetworkManager that `wce-box` needs. Then open a terminal and type:
+
+    wget https://raw.githubusercontent.com/ntai/wce-iiab/main/install.sh
+    sh install.sh
+    setup-iiab
+
+If one of them fails, run it again. When `setup-iiab` is done, type `sudo reboot` and
+go on with step 3.
 
 ## For maintainers
 
@@ -169,11 +196,17 @@ The installation log is `/var/log/wce-box-install.log`.
   in: US English, UTC time, user `wce`, computer name `box`, Xfce desktop. The
   image contains no password. Do not put it on GitHub; everyone makes their own.
   To use a Debian installer you already have, add `--iso FILE`.
-- **Unattended install.** Set `BOX_PORT` (a port name or `auto`) and
-  `BOX_ADMIN_PASSWORD`.
+- **First login.** The USB image also installs `debian-usb/first-login.sh`, which
+  opens a terminal and runs `install.sh` and `setup-iiab` whenever `wce` logs in,
+  until Internet-in-a-Box is installed.
+- **Unattended install.** Set `BOX_ADMIN_PASSWORD` and `IIAB_SIZE` (`small`,
+  `medium` or `large`) for `setup-iiab`, and `BOX_PORT` (a port name or `auto`)
+  for `start-iiab`.
 - **Code.** `wce-box` is one Python file that uses only the standard library, so
   it runs on a freshly installed Debian. `install.sh` only makes sure Python is
-  there, then runs `wce-box install`.
+  there, then runs `wce-box install`, which also creates `setup-iiab` and
+  `start-iiab`. Those only run `wce-box setup` and `wce-box start`. To use your own copy of `wce-box`, put it in
+  the same folder as `install.sh`.
 - **Tests.** `python3 -m unittest discover tests` runs anywhere. On an installed
   box, `sudo tests/serve_test.py` tests the DHCP and DNS service over a virtual
   cable in about 35 seconds.
@@ -186,5 +219,6 @@ Still to test:
 
 - The USB image on a real laptop, especially its Wi-Fi during installation
 - A real USB network adapter
+- Internet-in-a-Box in size medium or large
 - Student devices on the Wi-Fi of a real access point (the access point itself
   gets an address from the box)

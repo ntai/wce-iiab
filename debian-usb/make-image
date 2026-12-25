@@ -131,7 +131,10 @@ def main():
             "preseed.cfg": preseed,
             f"{HOOKS}/50wce-boot-disk": (HERE / "boot-disk.sh").read_bytes(),
             "wce/choose-disk.sh": (HERE / "choose-disk.sh").read_bytes(),
+            "wce/first-login.sh": (HERE / "first-login.sh").read_bytes(),
+            "wce/wce-install.desktop": (HERE / "wce-install.desktop").read_bytes(),
             "wce/install.sh": (HERE.parent / "install.sh").read_bytes(),
+            "wce/wce-box": (HERE.parent / "wce-box").read_bytes(),
         }))
         changes = ["-map", work / "addon.gz", ADDON]
         for number, (path, change) in enumerate(menus.items()):

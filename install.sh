@@ -1,5 +1,6 @@
 #!/bin/sh
-# Start here: prepares a classroom box (see README.md).
+# Start here: prepares a computer to become a classroom box (see README.md).
+# After it, run setup-iiab, and then start-iiab.
 #
 #   sh install.sh
 #
@@ -21,7 +22,7 @@ if [ "$(id -u)" -ne 0 ]; then
     command -v sudo >/dev/null ||
         die "sudo is not installed. Run this as root instead:  su -c 'sh $0'"
     echo "Administrator rights are needed; sudo may ask for your password."
-    exec sudo --preserve-env=WCE_BOX_URL,BOX_DOMAIN,BOX_PORT,BOX_ADMIN_PASSWORD \
+    exec sudo --preserve-env=WCE_BOX_URL,BOX_DOMAIN \
         sh "$0"
 fi
 

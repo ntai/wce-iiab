@@ -58,6 +58,24 @@ class Ports(unittest.TestCase):
             box.ask_port("nope")
 
 
+class Size(unittest.TestCase):
+    def ask(self, *answers, terminal=True, **env):
+        with (mock.patch("sys.stdin.isatty", return_value=terminal),
+              mock.patch("builtins.input", side_effect=answers),
+              mock.patch.dict("os.environ", env),
+              contextlib.redirect_stdout(io.StringIO())):
+            return box.ask_size()
+
+    def test_size(self):
+        self.assertEqual(self.ask(""), "small")
+        self.assertEqual(self.ask("4", "x", "2"), "medium")
+        self.assertEqual(self.ask("3"), "large")
+        self.assertEqual(self.ask(terminal=False), "small")
+        self.assertEqual(self.ask(IIAB_SIZE="large"), "large")
+        with self.assertRaises(box.Error):
+            self.ask(IIAB_SIZE="huge")
+
+
 class Vars(unittest.TestCase):
     def test_set_vars(self):
         text = "a: 1  # note\n#b: 5\nab: 2\nlast: 3"

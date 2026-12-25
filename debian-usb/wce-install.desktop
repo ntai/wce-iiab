@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Prepare the classroom box
+Exec=sh /usr/local/lib/wce/first-login.sh
+OnlyShowIn=XFCE;

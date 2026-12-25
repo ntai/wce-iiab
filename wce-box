@@ -1,13 +1,15 @@
 #!/usr/bin/python3 -I
 """wce-box: turn a Debian 13 laptop into an offline classroom server.
 
-  sudo ./wce-box install             install Internet-in-a-Box (needs internet)
+  sudo ./wce-box install             install the tools and the commands below
+  setup-iiab                         stop serving, connect to the internet, and
+                                     install Internet-in-a-Box if it is missing
   sudo wce-box add-zim FILE|URL...   add Kiwix content
-  sudo wce-box go-live [PORT|auto]   choose the classroom port and serve on it
-  sudo wce-box maintenance           stop serving, use the port for internet again
+  start-iiab [PORT|auto]             choose the classroom port and serve on it
   sudo wce-box status                check that everything works
 
-"install" can be run again after a failure; it continues where it stopped.
+"install" and "setup-iiab" can be run again after a failure; they continue where
+they stopped. "setup-iiab" and "start-iiab" run "wce-box setup" and "wce-box start".
 """
 # One file, standard library only: it must run on a freshly installed Debian.
 
@@ -58,7 +60,10 @@ IIAB_VARS = {
     "matomo_enabled": False,
 }
 
+SIZES = {"1": "small", "2": "medium", "3": "large"}     # IIAB's sets of apps
+
 SELF = Path("/usr/local/sbin/wce-box")
+BIN = Path("/usr/local/bin")
 CONF = Path("/etc/wce-box")
 RUN = Path("/run/wce-box")
 LEASES = Path("/var/lib/wce-box/leases")
@@ -71,6 +76,7 @@ NET = Path("/sys/class/net")
 NM_PROFILE = "wce-classroom"
 SERVICE = "wce-box-dhcp-dns"
 POLL = 5            # seconds between checks of the port
+ONLINE_WAIT = 60    # seconds to wait for the internet
 RECHECK = 60        # seconds between searches for other DHCP servers
 
 FREE, TAKEN, NO_CABLE = "free", "taken", "no cable"     # dhcp_probe results
@@ -122,18 +128,56 @@ def preflight():
         raise Error("This needs a 64-bit PC.")
     if not succeeds("systemctl", "is-active", "NetworkManager"):
         raise Error("NetworkManager is not running. Install Debian with the Xfce desktop.")
-    if not IIAB_DONE.exists():
-        free_gb = shutil.disk_usage("/").free // 2**30
-        mem_mb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // 2**20
-        if free_gb < 20:
-            raise Error(f"Needs 20 GB free disk; found {free_gb} GB.")
-        if mem_mb < 1800:
-            raise Error(f"Needs 2 GB of memory; found {mem_mb} MB.")
-        try:
-            socket.getaddrinfo("github.com", 443)
-        except OSError:
-            raise Error("No internet. Connect to the internet and run this again.")
     print("OK")
+
+
+def check_capacity():
+    free_gb = shutil.disk_usage("/").free // 2**30
+    mem_mb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // 2**20
+    if free_gb < 20:
+        raise Error(f"Needs 20 GB free disk; found {free_gb} GB.")
+    if mem_mb < 1800:
+        raise Error(f"Needs 2 GB of memory; found {mem_mb} MB.")
+
+
+def online():
+    try:
+        socket.create_connection(("github.com", 443), timeout=5).close()
+        return True
+    except OSError:
+        return False
+
+
+def wait_for_internet():
+    """NetworkManager may need a moment to connect."""
+    if online():
+        return
+    say("Waiting for the internet. Connect a network cable, Wi-Fi or a USB adapter.")
+    end = time.monotonic() + ONLINE_WAIT
+    while time.monotonic() < end:
+        connect_idle_ports()
+        time.sleep(2)
+        if online():
+            return
+    raise Error("No internet. Connect to the internet and run this again.")
+
+
+def ask_size():
+    """Which of IIAB's sets of apps? IIAB's own installer would ask this."""
+    size = os.environ.get("IIAB_SIZE")
+    if size:
+        if size not in SIZES.values():
+            raise Error(f"IIAB_SIZE must be one of: {', '.join(SIZES.values())}.")
+        return size
+    if not sys.stdin.isatty():
+        return "small"
+    say("Which Internet-in-a-Box? This chooses the apps; content is added later.")
+    print("  1) Small   (recommended)")
+    print("  2) Medium  (more apps; takes longer, needs more disk)")
+    print("  3) Large   (all apps)")
+    while (answer := input("Choice [1]: ").strip() or "1") not in SIZES:
+        print("Type 1, 2 or 3.")
+    return SIZES[answer]
 
 
 def ask_password():
@@ -186,11 +230,9 @@ def set_vars(text, values):
     return text
 
 
-def write_iiab_vars():
-    if VARS.exists():
-        return
+def write_iiab_vars(size):
     VARS.parent.mkdir(parents=True, exist_ok=True)
-    text = (IIAB / "iiab/vars/local_vars_small.yml").read_text()
+    text = (IIAB / f"iiab/vars/local_vars_{size}.yml").read_text()
     new = VARS.with_suffix(".new")
     new.write_text(set_vars(text, IIAB_VARS))
     new.rename(VARS)
@@ -215,11 +257,13 @@ def run_iiab_installer():
 
 
 def install_iiab():
-    if IIAB_DONE.exists():
-        say("Internet-in-a-Box is already installed")
-        return
+    # Ask everything first, so that nobody has to wait for a question.
+    size = None if VARS.exists() else ask_size()
+    create_console_user()
+    say("Installing what Internet-in-a-Box needs")
     clone_iiab()
-    write_iiab_vars()
+    if size:
+        write_iiab_vars(size)
     say(f"Installing Internet-in-a-Box. This can take an hour or more. Log: {LOG}")
     for attempt in 1, 2, 3:
         run_iiab_installer()
@@ -243,6 +287,26 @@ IdleAction=ignore
 """)
     run("systemctl", "mask", "-q", "sleep.target", "suspend.target",
         "hibernate.target", "hybrid-sleep.target", "suspend-then-hibernate.target")
+
+
+def install_commands():
+    """setup-iiab and start-iiab, which only call wce-box."""
+    for name in "setup", "start":
+        path = BIN / f"{name}-iiab"
+        path.write_text(f"""\
+#!/bin/sh
+# Part of wce-box. See: wce-box help
+[ "$(id -u)" -eq 0 ] && exec {SELF} {name} "$@"
+exec sudo --preserve-env=BOX_DOMAIN,BOX_PORT,BOX_ADMIN_PASSWORD,IIAB_SIZE \\
+    {SELF} {name} "$@"
+""")
+        path.chmod(0o755)
+
+
+def disable_debian_dnsmasq():
+    """IIAB installs Debian's own dnsmasq service, which would compete with ours."""
+    succeeds("systemctl", "disable", "-q", "--now", "dnsmasq")
+    succeeds("systemctl", "reset-failed", "dnsmasq")
 
 
 def install_service():
@@ -270,35 +334,44 @@ RestartSec=10
 WantedBy=multi-user.target
 """)
     run("systemctl", "daemon-reload")
-    # IIAB installs Debian's own dnsmasq service, which would compete with ours.
-    succeeds("systemctl", "disable", "-q", "--now", "dnsmasq")
-    succeeds("systemctl", "reset-failed", "dnsmasq")
+    disable_debian_dnsmasq()
     run("systemctl", "try-restart", SERVICE)    # use the new version if running
 
 
 def cmd_install():
+    """Everything but Internet-in-a-Box. The classroom network stays off."""
     preflight()
-    if not (CONF / "port").exists():
-        ask_port()
-    create_console_user()
+    wait_for_internet()
     say("Updating Debian")
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     run("apt-get", "-q", "update")
     run("apt-get", "-qy", "-o", "Dpkg::Options::=--force-confold", "dist-upgrade")
     run("apt-get", "-qy", "install", "git", "curl", "dnsmasq-base", "dnsutils")
-    install_iiab()
     never_sleep()
     install_service()
-    run("systemctl", "enable", "-q", SERVICE)
-    say("Installed. Next steps:")
+    install_commands()
+    say("Installed. Next, with internet:  setup-iiab")
+
+
+def cmd_setup():
+    """Leave the classroom network, and install IIAB from the internet."""
+    stop_serving()
+    if IIAB_DONE.exists():
+        disable_debian_dnsmasq()
+        say("Internet-in-a-Box is installed. The classroom network is off, so any "
+            "port can be used for internet.")
+        wait_for_internet()
+    else:
+        check_capacity()
+        wait_for_internet()
+        os.environ["DEBIAN_FRONTEND"] = "noninteractive"
+        install_iiab()
+        disable_debian_dnsmasq()
+        say("Internet-in-a-Box is installed. Restart the computer.")
     print("""\
-  1. sudo reboot
-  2. Add content:  sudo wce-box add-zim FILE-or-URL
+  Add content:  sudo wce-box add-zim FILE-or-URL
      or in a browser on this computer:  http://box/admin  (user iiab-admin)
-  3. Unplug from the internet and connect the wired port to the access point.
-     Turn off the access point's own DHCP server. The box starts serving by
-     itself within a minute, now and at every boot.
-     Check with:  sudo wce-box status""")
+  When all content is there, connect the access point and run:  start-iiab""")
 
 
 # ---------------------------------------------------------------- content
@@ -345,7 +418,9 @@ def cmd_add_zim(*sources):
     if not sources:
         raise Error("Usage: wce-box add-zim FILE-or-URL...")
     if not ZIMS.is_dir():
-        raise Error("Internet-in-a-Box is not installed yet.")
+        raise Error("Internet-in-a-Box is not installed yet. Run setup-iiab first.")
+    if any(is_url(source) for source in sources):
+        wait_for_internet()
     for source in sources:
         add_zim(source)
     run("iiab-make-kiwix-lib")
@@ -495,6 +570,18 @@ def delete_profile():
         run("nmcli", "-t", "con", "delete", NM_PROFILE)
 
 
+def connect_idle_ports(skip=None):
+    """Connect the wired ports that have a cable but no connection.
+
+    NetworkManager may have tried the classroom port first with its only
+    general profile, and left the port with internet unconnected.
+    """
+    for port in wired_ports():
+        state = output("nmcli", "-g", "GENERAL.STATE", "dev", "show", port)
+        if port != skip and has_cable(port) and state.startswith("30 "):
+            succeeds("nmcli", "-w", "0", "dev", "connect", port)
+
+
 def claim_port(port):
     """Give the port the classroom address."""
     if output("nmcli", "-g", "connection.interface-name",
@@ -507,12 +594,7 @@ def claim_port(port):
             "connection.autoconnect", "yes",
             "connection.autoconnect-priority", "100")
     run("nmcli", "-t", "con", "up", NM_PROFILE)
-    # NetworkManager may have tried the classroom port first with its only
-    # general profile, and left the port with internet unconnected.
-    for other in wired_ports():
-        state = output("nmcli", "-g", "GENERAL.STATE", "dev", "show", other)
-        if other != port and has_cable(other) and state.startswith("30 "):
-            succeeds("nmcli", "-w", "0", "dev", "connect", other)
+    connect_idle_ports(port)
 
 
 def dnsmasq_conf(port):
@@ -584,23 +666,24 @@ def cmd_serve():
         time.sleep(POLL)
 
 
-def cmd_go_live(port=None):
+def cmd_start(port=None):
+    """Serve the classroom, now and at every boot."""
     if not IIAB_DONE.exists():
-        raise Error("Run 'wce-box install' first.")
+        raise Error("Internet-in-a-Box is not installed yet. Run setup-iiab first.")
     ask_port(port)
     delete_profile()
     install_service()
     run("systemctl", "enable", "-q", SERVICE)
     run("systemctl", "restart", SERVICE)
     say(f"Classroom port: {read(CONF / 'port')}. Students open http://{BOX_NAME}")
-    print("Serving starts once the port is connected to the access point.")
-    print("Check with: sudo wce-box status   Undo with: sudo wce-box maintenance")
+    print("Serving starts once the port is connected to the access point, now and at")
+    print("every boot. Turn off the access point's own DHCP server.")
+    print("Check with: sudo wce-box status   Stop with: setup-iiab")
 
 
-def cmd_maintenance():
+def stop_serving():
     succeeds("systemctl", "disable", "-q", "--now", SERVICE)
     delete_profile()
-    say("Classroom network is off. The wired port can be used for internet again.")
 
 
 # ---------------------------------------------------------------- status
@@ -634,12 +717,12 @@ def cmd_status():
 
     say("Classroom network")
     if not succeeds("systemctl", "is-enabled", SERVICE):
-        print("  off (start it with: sudo wce-box go-live)")
+        print("  off (start it with: start-iiab)")
         return failed
     print(f"  chosen port: {read(CONF / 'port')}")
     port = read(RUN / "port")
     if not succeeds("systemctl", "is-active", SERVICE):
-        check("serving (not started yet; reboot first)", False)
+        check("serving (not running; run start-iiab)", False)
     elif not port:
         check("serving", False)
         print("       ", output("journalctl", "-u", SERVICE, "-n", "1",
@@ -660,8 +743,8 @@ def cmd_status():
 COMMANDS = {
     "install": (cmd_install, 0),            # function, most arguments
     "add-zim": (cmd_add_zim, None),
-    "go-live": (cmd_go_live, 1),
-    "maintenance": (cmd_maintenance, 0),
+    "setup": (cmd_setup, 0),                # setup-iiab
+    "start": (cmd_start, 1),                # start-iiab
     "status": (cmd_status, 0),
     "serve": (cmd_serve, 0),                # run by the service
 }
