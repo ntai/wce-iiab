@@ -143,11 +143,20 @@ Do this **before the box goes to the school**, while it still has internet.
 
 1. On the box, open the web browser (the globe at the bottom of the screen) and go to
    **<http://box/admin>**.
-2. Log in as `iiab-admin`, with the password you chose in step 2.
+2. Log in as `iiab-admin`, with the password you chose for it in step 2.
+
+   ![The sign-in window, with the user name iiab-admin](docs/admin/1-sign-in.png)
+
 3. Click **Install Content** at the top, then **Quick Pick** on the left.
-4. Choose **one** collection from this table.
+4. Choose **one** collection from the table below.
 5. Click **Install Selected Collection**. It also installs the apps that the collection
    needs.
+
+   ![The Quick Pick page. Red frames show where to click](docs/admin/2-quick-pick.png)
+
+   The red frames show where to click. If **Storage for Preset** is red, as it is here,
+   the collection does not fit on this computer. Choose a smaller one. Orange means
+   that it fits, but almost fills the disk.
 
 | Collection | Choose it for | Download |
 |---|---|---|
@@ -225,8 +234,11 @@ on the admin page, <http://box/admin>, under **Configure**, **Network Parameters
 | **Gateway** | The same, and the box also has an internet connection on a second port or Wi-Fi. Students get internet only if you also tick **Check to Enable traffic from LAN to WAN** | The box |
 | **Appliance** | The school already has a network, and the box joins it | The school's router |
 
-Click **Save Configuration**. This only saves your choice; `start-iiab` puts it to
-work. You do not need **Install Configured Options**.
+![The Network Parameters page. Red frames show where to click](docs/admin/3-network-role.png)
+
+With LAN Controller, leave everything else on that page as it is. Click **Save
+Configuration**. This only saves your choice; `start-iiab` puts it to work. You do not
+need **Install Configured Options**.
 
 **Set up the access point** (LAN Controller and Gateway). The box gives out the network
 addresses, so the access point must not.
