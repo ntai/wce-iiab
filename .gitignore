@@ -1,3 +1,5 @@
 __pycache__/
 *.iso
 *.partial
+.idea/
+.vscode/
