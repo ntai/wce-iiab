@@ -82,25 +82,57 @@ when you are done.
 2. Start it from the USB stick. Most computers show a boot menu if you press F12,
    F9 or Esc right after turning them on.
 3. Choose **Classroom box (erases the disk)** and press Enter.
-4. Choose a password for the user `wce`, and write it down.
-5. Check the disk shown on the screen, then answer **Yes** to erase it.
-6. When the installation is complete, remove the USB stick, choose Continue, and
-   log in as `wce`.
+
+   ![The boot menu, with "Classroom box (erases the disk)" selected](docs/install/1-boot-menu.png)
+
+4. Choose a password for the user `wce`, type it twice, and write it down. Click
+   **Continue**.
+
+   ![Two boxes for the password](docs/install/2-password.png)
+
+5. Check the disk shown on the screen. Here it is "Virtual disk 1"; yours has another
+   name. **Everything on it will be erased.** Choose **Yes**, and click **Continue**.
+
+   ![The question "Write the changes to disks?", with Yes selected](docs/install/3-erase-disk.png)
+
+6. Wait. The computer downloads and installs Debian by itself.
+
+   ![A progress bar](docs/install/4-progress.png)
+
+7. When it says **Installation complete**, remove the USB stick, and click **Continue**.
+   The computer restarts.
+
+   ![The message "Installation complete"](docs/install/5-complete.png)
+
+8. Type `wce` in the upper box and your password from number 4 in the lower one. Click
+   **Log In**.
+
+   ![The login screen: type wce above, and the password below](docs/install/6-login.png)
 
 The installer also asks for the Wi-Fi network if there is no cable, and which disk
 to use if there are several.
 
 **Internet-in-a-Box**
 
-After you log in, a window opens by itself. It asks for:
+After you log in, a window opens by itself:
 
-- **The password of `wce`.** It stays invisible as you type.
-- **A new password for `iiab-admin`**, the administrator account. Write it down for
-  the school.
+![A window that asks for the password of wce](docs/install/7-first-window.png)
 
-The rest runs by itself. Allow 15 minutes to over an hour. If it fails, press Enter
-to try again; it continues where it stopped. If you close the window, it opens again
-at the next login.
+It asks for:
+
+- **The password of `wce`.** It stays invisible as you type. Press Enter after it.
+- **A new password for `iiab-admin`**, the administrator account. Use at least 8
+  characters, and type it twice. Write it down for the school.
+
+The rest runs by itself. Allow 15 minutes to over an hour. If the screen goes dark, the
+installation goes on. Press a key, and log in again as `wce` to see it.
+
+When it is finished, it says so. Press Enter to restart the computer:
+
+![The message "Internet-in-a-Box is installed"](docs/install/8-finished.png)
+
+If it fails, press Enter to try again; it continues where it stopped. If you close the
+window, it opens again at the next login.
 
 The window runs two scripts: `install.sh` updates Debian and installs the tools of
 the box, and `setup-iiab` installs Internet-in-a-Box.
@@ -204,6 +236,10 @@ addresses, so the access point must not.
 2. Give it a fixed address from `10.10.10.1` to `10.10.10.9`.
 3. Connect the box to one of its **LAN** ports, not the WAN/Internet port.
 
+**Warning: keep the classroom network apart from any other network.** Do not run a cable
+from the access point to your home, office or school network. Both networks would give
+out addresses, and computers on either could lose their connection.
+
 **Then run `start-iiab`.** It asks which wired port goes to the access point. Choose
 `a` if you are unsure; then a different USB adapter works later, too. Setting up the
 network takes a minute or two, and is needed only once. From then on it starts with the
@@ -252,6 +288,16 @@ Run `sudo wce-box status` first. Under "Network" it may say:
 | connect the cable, and turn on the access point | Do that, and wait a minute |
 | That network has its own DHCP server | Turn off DHCP on the access point. The box also says this, correctly, when plugged into a home or office network |
 | Starting | Wait a minute and run it again |
+
+**A computer lost its internet when it joined the classroom network?** A computer that is
+on your own network and on the classroom network at the same time may send its internet
+traffic to the box, which has none. Disconnect it from the classroom network, and its
+internet comes back. To stay on both, on Linux, find the name of the classroom connection
+with `nmcli connection`, and type this with that name:
+
+    nmcli connection modify "Wired connection 2" ipv4.never-default yes ipv4.ignore-auto-dns yes
+
+Then disconnect and connect again, and open <http://10.10.10.10> instead of `http://box`.
 
 If `start-iiab` says that Internet-in-a-Box could not set up its network, run it again.
 The log of the installation and the network setup is `/var/log/wce-box-install.log`.
