@@ -389,8 +389,6 @@ with a real USB network adapter and access point, all three network roles were t
 also after a restart, and with a second DHCP server on the network.
 Still to test:
 
-- A complete new installation since `wce-box` uses IIAB's own network (it was tested on
-  a box that already had Internet-in-a-Box)
 - Installing over Wi-Fi, without a cable
 - Appliance over a cable (tested over Wi-Fi), and Gateway with two wired ports
 - Installing a complete collection with Quick Pick. **Medical** and **IIAB Starter
