@@ -193,6 +193,24 @@ class Network(unittest.TestCase):
         self.assertTrue(self.shown(self.ROLE + "Appliance", "Appliance", True)[0])
 
 
+class Fetch(unittest.TestCase):
+    def fetch(self, failures):
+        error = box.subprocess.CalledProcessError(128, "git")
+        with (mock.patch.object(box, "run", side_effect=[error] * failures + [None]) as run,
+              mock.patch.object(box.time, "sleep"),
+              contextlib.redirect_stdout(io.StringIO())):
+            box.fetch_commit("repo", "abc")
+        return run.call_count
+
+    def test_tries_again(self):
+        self.assertEqual(self.fetch(0), 1)
+        self.assertEqual(self.fetch(3), 4)
+
+    def test_gives_up(self):
+        with self.assertRaises(box.subprocess.CalledProcessError):
+            self.fetch(len(box.FETCH_WAITS) + 1)
+
+
 class Vars(unittest.TestCase):
     def test_set_vars(self):
         text = "a: 1  # note\n#b: 5\nab: 2\nlast: 3"

@@ -49,6 +49,7 @@ IIAB_COMMITS = {
     "iiab-admin-console": "593fdf18f7eaf909c7134e7e185b19ecd2673a07",
     "iiab-factory": "766bd4d2d23e93082535bcfa74ef638468b13ca6",
 }
+FETCH_WAITS = 5, 15, 30, 60, 60      # seconds between tries
 IIAB_VARS = {
     "iiab_hostname": BOX_NAME,
     "iiab_domain": BOX_DOMAIN,
@@ -229,6 +230,25 @@ def create_console_user():
     run("chpasswd", input=f"iiab-admin:{password}\n", text=True)
 
 
+def fetch_commit(repo, commit):
+    """Download one version, without its history, over a possibly weak connection.
+
+    HTTP/1.1, because some networks break off long HTTP/2 downloads.
+    """
+    for wait in *FETCH_WAITS, None:
+        try:
+            run("git", "-C", repo, "-c", "http.version=HTTP/1.1",
+                "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60",
+                "fetch", "-q", "--depth", "1", "origin", commit)
+            return
+        except subprocess.CalledProcessError:
+            if wait is None:
+                raise
+            print(f"The download broke off. Trying again in {wait} seconds.",
+                  flush=True)
+            time.sleep(wait)
+
+
 def clone_iiab():
     for name, commit in IIAB_COMMITS.items():
         repo = IIAB / name
@@ -236,7 +256,10 @@ def clone_iiab():
             continue
         partial = IIAB / f"{name}.partial"
         shutil.rmtree(partial, ignore_errors=True)
-        run("git", "clone", "-q", f"https://github.com/iiab/{name}", partial)
+        run("git", "init", "-q", "-b", "master", partial)
+        run("git", "-C", partial, "remote", "add", "origin",
+            f"https://github.com/iiab/{name}")
+        fetch_commit(partial, commit)
         run("git", "-C", partial, "reset", "-q", "--hard", commit)
         partial.rename(repo)
 
