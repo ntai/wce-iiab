@@ -356,8 +356,12 @@ go on with step 3.
   873: no login and no encryption, read-only, and only the folders in `SHARES` in
   `wce-box`. Anyone on the classroom network can read them while it runs. `copy-iiab`
   collects the files in `*.incoming` folders and moves them into place when complete.
-- **IIAB version.** Pinned by the `*_COMMIT` lines at the top of `wce-box`. After
-  changing them, test a complete installation on a freshly installed computer.
+- **IIAB version.** Pinned by `IIAB_COMMITS` at the top of `wce-box`. After
+  changing it, test a complete installation on a freshly installed computer.
+- **Ansible collections.** IIAB gets them from galaxy.ansible.com, which is down at
+  times. `setup-iiab` downloads them from GitHub instead, in the versions pinned by
+  `COLLECTIONS`, and rewrites IIAB's `collections.yml` to use those. When you change
+  the IIAB version, compare the list with IIAB's own `collections.yml`.
 - **USB image.** `make-usb.sh` runs `debian-usb/make-image` and writes the result
   to a stick. `make-image` downloads the current Debian installer and makes
   `wce-debian.iso`, with the answers from `debian-usb/preseed.cfg` built
